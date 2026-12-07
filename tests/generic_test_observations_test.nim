@@ -24,6 +24,15 @@ import std/[os, strutils, unittest]
 
 import repro_test_adapters
 
+when TestExecutionLadder is seq[string]:
+  proc sameLadder(a, b: TestExecutionLadder): bool = a == b
+else:
+  # A ladder of data is steps of case objects, which have no ``==``; two
+  # ladders are the same exactly when their canonical byte forms are.
+  import runquota_ladder
+  proc sameLadder(a, b: TestExecutionLadder): bool =
+    encodeLadder(a) == encodeLadder(b)
+
 const ObservationsSource =
   currentSourcePath().parentDir.parentDir /
     "src" / "repro_test_adapters" / "generic_test_observations.nim"
@@ -35,11 +44,16 @@ suite "M20 the generic declaration is shared, not copied":
     check declaration.extensionId == TestExecutionExtensionId
     check declaration.owner == TestExecutionExtensionOwner
     check declaration.schemaVersion == TestExecutionSchemaVersion
-    check declaration.migrations == testExecutionMigrations()
+    check sameLadder(declaration.steps, testExecutionMigrations())
     # THE LADDER MUST REACH THE DECLARED VERSION or RunQuota refuses the
     # declaration outright and every row this package produces is lost
     # with nothing to say so.
-    check declaration.migrations.len == int(declaration.schemaVersion)
+    check declaration.steps.len == int(declaration.schemaVersion)
+    # A consumer built before the field was named ``steps`` reads the same
+    # ladder under its former name.
+    check sameLadder(declaration.migrations, declaration.steps)
+    # The comparison can fail: an empty ladder is not this one.
+    check not sameLadder(declaration.steps, default(TestExecutionLadder))
 
   test "this package spells no part of the triple itself":
     # THE ASSERTION EQUALITY CANNOT MAKE. Comparing two constants proves
