@@ -251,6 +251,12 @@ jobs:
           test "$(git -C ../reprobuild rev-parse HEAD)" = "$sibling_rev"
           test -z "$(git -C ../reprobuild status --porcelain --untracked-files=no)"
           git -C ../reprobuild rev-parse HEAD
+          # ../runquota is one too: ct_test_interface imports its
+          # runquota_ladder (extension ladders are RunQuota's data).
+          runquota_rev="$("$REPROBUILD_BOOTSTRAP_PYTHON" ci/locked-sibling-revision.py repro.lock runquota)"
+          test "$(git -C ../runquota rev-parse HEAD)" = "$runquota_rev"
+          test -z "$(git -C ../runquota status --porcelain --untracked-files=no)"
+          git -C ../runquota rev-parse HEAD
 
       - name: Verify the CI engine reads the committed lock
         # Compiles the lock reader of the pinned engine setup-dev-env reports
