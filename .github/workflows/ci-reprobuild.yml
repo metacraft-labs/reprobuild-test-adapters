@@ -68,31 +68,138 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        if: matrix.os == 'linux'
+        with:
+          # The pinned reprobuild package is published to the private Attic
+          # cache by reprobuild's release workflow. Without the substituter
+          # and a pull-capable token this lane compiles the engine from source.
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # The Linux legs run the fleet-pinned engine as its exact Nix package and
+      # record its identities here. setup-dev-env receives the same store path
+      # as `repro-package` below, so it builds no second engine.
+      - name: Bind the fleet-pinned Linux Repro package
+        id: linux_runtime
+        if: matrix.os == 'linux'
+        shell: bash
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.ci_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          own_sha="$(git rev-parse HEAD)"
+          test "$own_sha" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=no)"
+          own_root="$(git rev-parse --show-toplevel)"
+          receipt_python_out="$(nix build --no-link --print-out-paths --no-update-lock-file "git+file://$own_root?rev=$own_sha&shallow=1#ci-receipt-python")"
+          test -x "$receipt_python_out/bin/python3"
+          receipt_python="$receipt_python_out/bin/python3"
+          "$receipt_python" -c 'import json,sys; print(sys.version)'
+          # The engine that runs `repro build`/`repro test` on this lane is the
+          # fleet pin, the revision setup-dev-env@dev installs by default
+          # (its pins/reprobuild.json), not the ../reprobuild sibling's. This
+          # step runs before setup-dev-env, so it reads the pin from the same
+          # ref; setup-dev-env admits the package only if it is that pin's.
+          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/dev#pins.reprobuild.rev)"
+          [[ "$repro_rev" =~ ^[0-9a-f]{40}$ ]]
+          package_json="$RUNNER_TEMP/adapters-own-repro-package.json"
+          nix build --no-link --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev#reprobuild" > "$package_json"
+          package="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(x[0]["outputs"]["out"])' "$package_json")"
+          receipt="$RUNNER_TEMP/adapters-repro-runtime-receipt"
+          mkdir "$receipt"
+          printf '%s\n' "$receipt_python_out" > "$receipt/python-output.txt"
+          nix path-info --derivation "$receipt_python_out" > "$receipt/python-derivation.txt"
+          sha256sum "$receipt_python" > "$receipt/python-executable.sha256"
+          "$receipt_python" --version > "$receipt/python-version.txt"
+          "$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(json.dumps({"drvPath":x[0]["drvPath"],"outputs":x[0]["outputs"]},indent=2))' "$package_json" > "$receipt/package.json"
+          test -x "$package/bin/repro"
+          test -x "$package/bin/.repro-wrapped"
+          test -x "$package/libexec/reprobuild-nix-daemon"
+          # refresh-build-auth runs outside any dev shell, where the runner
+          # image has no python3; it reads REPROBUILD_BOOTSTRAP_PYTHON first.
+          {
+            printf 'REPROBUILD_REPRO=%s/bin/repro\n' "$package"
+            printf 'REPROBUILD_NIX_DAEMON_BIN=%s/libexec/reprobuild-nix-daemon\n' "$package"
+            printf 'REPROBUILD_BOOTSTRAP_PYTHON=%s\n' "$receipt_python"
+          } >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$package" >> "$GITHUB_PATH"
+          printf 'package=%s\n' "$package" >> "$GITHUB_OUTPUT"
+          printf 'rev=%s\n' "$repro_rev" >> "$GITHUB_OUTPUT"
+          nix flake metadata --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev" > "$RUNNER_TEMP/adapters-own-repro-source.json"
+          "$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["locked"]["rev"]==sys.argv[2]; print(json.dumps({"locked":x["locked"],"path":x["path"]},indent=2))' "$RUNNER_TEMP/adapters-own-repro-source.json" "$repro_rev" > "$receipt/source.json"
+          # `nix flake metadata` only names the source store path; with lazy
+          # fetching the path is not materialised, and sha256sum below then fails
+          # with "No such file or directory". Prefetch copies the source into the
+          # store, and its store path must be the one metadata reported.
+          nix flake prefetch --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev" > "$RUNNER_TEMP/adapters-own-repro-prefetch.json"
+          "$receipt_python" -c 'import json,sys; m=json.load(open(sys.argv[1])); p=json.load(open(sys.argv[2])); assert p["storePath"]==m["path"]; assert p["hash"]==m["locked"]["narHash"]' "$RUNNER_TEMP/adapters-own-repro-source.json" "$RUNNER_TEMP/adapters-own-repro-prefetch.json"
+          source_root="$("$receipt_python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$RUNNER_TEMP/adapters-own-repro-source.json")"
+          sha256sum "$source_root/flake.nix" "$source_root/flake.lock" "$package/bin/repro" "$package/bin/.repro-wrapped" "$package/libexec/reprobuild-nix-daemon" | tee "$receipt/identities.sha256"
+
+      # The Linux package build above can outlast the first token (job
+      # 131177548993 in nim-acp: a 61-minute-old token failed the sibling
+      # clone), and setup-dev-env's Git CLI credential cannot be rotated while
+      # it runs, so mint a fresh one for it.
+      - name: Mint a fresh installation token for setup-dev-env
+        id: ci_token_setup
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
       - name: Setup dev env (reprobuild flavor)
         # setup-dev-env clones the siblings listed in .github/sibling-repos
         # (reprobuild, providing the actual ct_test_interface source leaf) at the
         # workspace-lock-pinned revisions before materialising the env.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@f03de3f50fb35a10a8707c16cfdf5b6907435475
+        id: dev-env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # The Reprobuild engine is the fleet pin: the `reprobuild` input of
-          # nixos-modules' (metacraft-labs/devops-modules) flake.lock. Every leg builds that revision from
-          # source (Windows ARM64 as x64 under emulation), so CI runs the
-          # engine the fleet runs; a release install would not. The companion
-          # pins are that revision's own flake.lock entries. These literals
-          # follow nixos-modules and are replaced when the pin moves into infra.
+          # The Reprobuild engine is the fleet pin, the action's default:
+          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # built against the bootstrap libraries that pinned revision locks.
+          # The Linux legs hand in the Nix package of that revision bound
+          # above, which setup admits only as that pinned flake's own package
+          # output; the other legs install the pin themselves (Windows ARM64
+          # as x64 under emulation). tests/test_ci_engine_reads_committed_lock.py
+          # refuses an override.
           # This engine is independent of the ../reprobuild sibling, which is a
           # source dependency (ct_test_interface) at the revision repro.lock pins.
-          repro-from-source: "true"
-          repro-build-pin: 84b459adda91535f0b89424dfc95aa34bfa67a32
-          repro-runquota-pin: f9e1a4d3f3ba7840aefe56883127653af9c5a608
-          repro-io-mon-pin: 35829647d603b481276d2632b39ec2a9ce3625b2
-          repro-stackable-hooks-pin: c1d55ce33fb2a29e4cf8d8bdbe1713f355370d0a
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          repro-package: ${{ steps.linux_runtime.outputs.package }}
+          gh-token: ${{ steps.ci_token_setup.outputs.token }}
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+
+      - name: Assert the pinned engine
+        # setup-dev-env reports the engine it installed. It is the pin, not an
+        # override; on Linux it is the package bound above, and a source build
+        # is a clean checkout of that commit. Windows may install the pin
+        # prerelease, which has no checkout.
+        shell: bash
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+          BOUND_REV: ${{ steps.linux_runtime.outputs.rev }}
+        run: |
+          set -euo pipefail
+          echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          test "${REPRO_ORIGIN}" = pin
+          if [ "${RUNNER_OS}" = Linux ]; then
+            test "${REPRO_INSTALL_SOURCE}" = package
+            test "${REPRO_COMMIT}" = "${BOUND_REV}"
+          elif [ "${REPRO_INSTALL_SOURCE}" = source ] && [ "${RUNNER_OS}" != Windows ]; then
+            test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
+            test -z "$(git -C .reprobuild-src status --porcelain)"
+          fi
 
       - name: Verify the inherited job Git authentication scope
         if: matrix.os == 'linux'
@@ -112,54 +219,6 @@ jobs:
           done
           printf 'Qualified inherited Git authentication key count: %s\n' "$count"
 
-      - name: Bind selected release Python for authentication refresh
-        if: matrix.os == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # A source build (no release asset, e.g. linux-arm64) exports its own
-          # rooted interpreter; there is no release package to bind.
-          if [ -n "${REPROBUILD_BOOTSTRAP_PYTHON:-}" ]; then
-            echo "Source bootstrap already provides $REPROBUILD_BOOTSTRAP_PYTHON"
-            exit 0
-          fi
-          # setup-reprobuild reuses a `repro` already on PATH and then installs
-          # no release (garm-zsaxhybzsdv1 ships /usr/local/bin/repro; job
-          # 127852443253 failed `test -x .../reprobuild-release/bin/repro-python`
-          # here). The runner image has no python3 either, and the next step
-          # needs an interpreter, so use the same Nix python3 the owning-package
-          # step builds below; setup has only just finished, so its token is
-          # still fresh for this local-flake build.
-          if [ ! -e "$RUNNER_TEMP/reprobuild-release/bin/repro-python" ]; then
-            own_root="$(git rev-parse --show-toplevel)"
-            own_sha="$(git rev-parse HEAD)"
-            receipt_python_out="$(nix build --no-link --print-out-paths --no-update-lock-file "git+file://$own_root?rev=$own_sha&shallow=1#ci-receipt-python")"
-            test -x "$receipt_python_out/bin/python3"
-            "$receipt_python_out/bin/python3" -c 'import json,sys; print(sys.version)'
-            printf 'REPROBUILD_BOOTSTRAP_PYTHON=%s\n' "$receipt_python_out/bin/python3" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          case "$RUNNER_TEMP" in /*) ;; *) echo "Missing absolute release runtime root" >&2; exit 1 ;; esac
-          case "$RUNNER_TEMP" in *$'\n'*|*$'\r'*) echo "Invalid release runtime root" >&2; exit 1 ;; esac
-          release_root="$RUNNER_TEMP/reprobuild-release"
-          test -x "$release_root/bin/repro-python"
-          test -d "$release_root/lib/python3.13"
-          test "$(command -v repro)" = "$release_root/bin/repro"
-          wrapper="$RUNNER_TEMP/adapters-auth-release-python"
-          test ! -e "$wrapper"
-          test ! -L "$wrapper"
-          cat > "$wrapper" <<'AUTH_PYTHON'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          export PYTHONHOME="$RUNNER_TEMP/reprobuild-release"
-          export PYTHONPATH="$PYTHONHOME/lib"
-          export PYTHONNOUSERSITE=1
-          exec "$PYTHONHOME/bin/repro-python" -P -S "$@"
-          AUTH_PYTHON
-          chmod 700 "$wrapper"
-          "$wrapper" -c 'import json,sys; print(sys.version)'
-          printf 'REPROBUILD_BOOTSTRAP_PYTHON=%s\n' "$wrapper" >> "$GITHUB_ENV"
-
       - name: Refresh job-scoped authentication for the owning Nix package
         if: matrix.os == 'linux'
         uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
@@ -168,71 +227,77 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
-      - name: Bind the fleet-pinned Linux Repro package
+      - name: Test the locked-sibling reader the next step relies on
+        # ci/locked-sibling-revision.py decides which ../reprobuild revision
+        # every Linux run accepts, so its own test runs first, with the same
+        # receipt Python (it needs tomllib).
+        if: matrix.os == 'linux'
+        shell: bash
+        run: PYTHON="$REPROBUILD_BOOTSTRAP_PYTHON" bash tests/test_locked_sibling_revision.sh
+
+      - name: Verify the bound package and the locked reprobuild sibling
         if: matrix.os == 'linux'
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          own_sha="$(git rev-parse HEAD)"
-          test "$own_sha" = "$GITHUB_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=no)"
-          own_root="$(git rev-parse --show-toplevel)"
-          receipt_python_out="$(nix build --no-link --print-out-paths --no-update-lock-file "git+file://$own_root?rev=$own_sha&shallow=1#ci-receipt-python")"
-          test -x "$receipt_python_out/bin/python3"
-          receipt_python="$receipt_python_out/bin/python3"
+          # The Linux lane runs the receipted package, not another engine.
+          test "$(command -v repro)" = "$REPROBUILD_REPRO"
           # The ../reprobuild sibling is a source dependency (ct_test_interface),
           # so it must sit at the revision this commit's own repro.lock pins; the
           # tree was shown clean above, so the file is the committed lock.
-          sibling_rev="$("$receipt_python" ci/locked-sibling-revision.py repro.lock reprobuild)"
+          sibling_rev="$("$REPROBUILD_BOOTSTRAP_PYTHON" ci/locked-sibling-revision.py repro.lock reprobuild)"
           test "$(git -C ../reprobuild rev-parse HEAD)" = "$sibling_rev"
           test -z "$(git -C ../reprobuild status --porcelain --untracked-files=no)"
-          # The engine that runs `repro build`/`repro test` on this lane is the
-          # fleet pin, the same revision as repro-build-pin above, not the
-          # sibling's.
-          repro_rev="$(sed -n 's/^ *repro-build-pin: *\([0-9a-f]\{40\}\) *$/\1/p' .github/workflows/ci-reprobuild.yml)"
-          test "${#repro_rev}" -eq 40
-          package_json="$RUNNER_TEMP/adapters-own-repro-package.json"
-          nix build --no-link --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev#reprobuild" > "$package_json"
-          package="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(x[0]["outputs"]["out"])' "$package_json")"
-          receipt="$RUNNER_TEMP/adapters-repro-runtime-receipt"
-          mkdir "$receipt"
-          printf '%s\n' "$receipt_python_out" > "$receipt/python-output.txt"
-          nix path-info --derivation "$receipt_python_out" > "$receipt/python-derivation.txt"
-          sha256sum "$receipt_python" > "$receipt/python-executable.sha256"
-          "$receipt_python" --version > "$receipt/python-version.txt"
-          "$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(json.dumps({"drvPath":x[0]["drvPath"],"outputs":x[0]["outputs"]},indent=2))' "$package_json" > "$receipt/package.json"
-          test -x "$package/bin/repro"
-          test -x "$package/bin/.repro-wrapped"
-          test -x "$package/libexec/reprobuild-nix-daemon"
-          printf 'REPROBUILD_REPRO=%s/bin/repro\n' "$package" >> "$GITHUB_ENV"
-          printf 'REPROBUILD_NIX_DAEMON_BIN=%s/libexec/reprobuild-nix-daemon\n' "$package" >> "$GITHUB_ENV"
-          printf '%s/bin\n' "$package" >> "$GITHUB_PATH"
-          nix flake metadata --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev" > "$RUNNER_TEMP/adapters-own-repro-source.json"
-          "$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["locked"]["rev"]==sys.argv[2]; print(json.dumps({"locked":x["locked"],"path":x["path"]},indent=2))' "$RUNNER_TEMP/adapters-own-repro-source.json" "$repro_rev" > "$receipt/source.json"
-          # `nix flake metadata` only names the source store path; with lazy
-          # fetching the path is not materialised, and sha256sum below then fails
-          # with "No such file or directory". Prefetch copies the source into the
-          # store, and its store path must be the one metadata reported.
-          nix flake prefetch --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev" > "$RUNNER_TEMP/adapters-own-repro-prefetch.json"
-          "$receipt_python" -c 'import json,sys; m=json.load(open(sys.argv[1])); p=json.load(open(sys.argv[2])); assert p["storePath"]==m["path"]; assert p["hash"]==m["locked"]["narHash"]' "$RUNNER_TEMP/adapters-own-repro-source.json" "$RUNNER_TEMP/adapters-own-repro-prefetch.json"
-          source_root="$("$receipt_python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$RUNNER_TEMP/adapters-own-repro-source.json")"
           git -C ../reprobuild rev-parse HEAD
-          sha256sum "$source_root/flake.nix" "$source_root/flake.lock" "$package/bin/repro" "$package/bin/.repro-wrapped" "$package/libexec/reprobuild-nix-daemon" | tee "$receipt/identities.sha256"
+          # ../runquota is one too: ct_test_interface imports its
+          # runquota_ladder (extension ladders are RunQuota's data).
+          runquota_rev="$("$REPROBUILD_BOOTSTRAP_PYTHON" ci/locked-sibling-revision.py repro.lock runquota)"
+          test "$(git -C ../runquota rev-parse HEAD)" = "$runquota_rev"
+          test -z "$(git -C ../runquota status --porcelain --untracked-files=no)"
+          git -C ../runquota rev-parse HEAD
 
       - name: Verify the CI engine reads the committed lock
-        # Compiles the lock reader of the workflow-pinned engine and parses
-        # repro.lock with it. The sibling clone is shallow at the locked
-        # revision, so the pinned engine's revision is fetched explicitly.
+        # Compiles the lock reader of the pinned engine setup-dev-env reports
+        # and parses repro.lock with it. The sibling clone is shallow at the
+        # locked revision, so the engine's revision is fetched explicitly.
         if: matrix.os == 'linux'
         shell: bash
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          pin="$(sed -n 's/^ *repro-build-pin: *\([0-9a-f]\{40\}\) *$/\1/p' .github/workflows/ci-reprobuild.yml)"
-          test "${#pin}" -eq 40
-          git -C ../reprobuild cat-file -e "$pin^{commit}" 2>/dev/null || git -C ../reprobuild fetch --depth=1 --no-tags origin "$pin"
-          dev-exec python3 tests/test_ci_engine_reads_committed_lock.py
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          git -C ../reprobuild cat-file -e "${REPRO_COMMIT}^{commit}" 2>/dev/null || git -C ../reprobuild fetch --depth=1 --no-tags origin "${REPRO_COMMIT}"
+          dev-exec python3 tests/test_ci_engine_reads_committed_lock.py --revision "${REPRO_COMMIT}"
+
+      - name: Verify the recipe declares and locks every sibling it reads
+        # The tests compile against ../reprobuild/libs/ct_test_interface/src,
+        # and the sibling checkout above is bound to repro.lock's reprobuild
+        # pin, so repro.nim must declare reprobuild and the lock must pin it.
+        if: matrix.os == 'linux'
+        shell: bash
+        run: python3 tests/test_recipe_declares_its_siblings.py
+
+      - name: Verify every test file is run by CI
+        # A file under tests/ that no workflow step and no repro.nim
+        # AdapterTestSpec runs fails this step; this repository has no
+        # manual-only tests.
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          "$REPROBUILD_BOOTSTRAP_PYTHON" tests/test_every_test_is_scheduled.py
+
+      - name: Verify the dev shell writes nothing into another repository
+        # Enters this flake's dev shell from a scratch repository (it must
+        # write nothing there) and from this checkout (it must install the
+        # pre-commit hook). Runs after the authentication refresh above, which
+        # the dev shell's flake inputs are fetched with.
+        if: matrix.os == 'linux'
+        shell: bash
+        run: bash tests/test_dev_shell_writes_nothing_elsewhere.sh
 
       - name: Retain Linux runtime source and package identities
         if: always() && matrix.os == 'linux'
@@ -248,7 +313,7 @@ jobs:
       # HTTP 401. The Linux lane refreshes before its own Nix build above.
       - name: Refresh authentication before repro build
         if: matrix.os != 'linux'
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -269,7 +334,7 @@ jobs:
 
       - name: Refresh authentication before repro test
         if: matrix.os != 'linux'
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -354,3 +419,106 @@ jobs:
             ${{ runner.temp }}/adapters-checkout-git-templates/result.txt
           if-no-files-found: warn
           retention-days: 7
+
+  # The downstream lane: the consumers of the `repro_test_adapters` contract,
+  # run against THIS commit of it (ci/downstream-consumers.sh has the full
+  # rationale). reprobuild-ct-test-runner instantiates the `TestRunner`
+  # contract and reprobuild recognizes it; without this job a consumer met a
+  # contract change only when it next moved its pin.
+  #
+  # CONSUMER REVISIONS. Each consumer is tested at the head of its `dev`, the
+  # line an adapters pull request to `dev` is promoted beside. The head is
+  # resolved ONCE, in the first step, and every later step uses that commit,
+  # which the step summary names, so a run is reproducible from its log.
+  #
+  # LINUX x64 ONLY. The contract is platform-neutral source; the per-platform
+  # build of this package is the `reprobuild` job's matrix above. Both
+  # consumers' dev shells are Nix flakes, which the Linux pool serves.
+  #
+  # A MISSING CONSUMER IS AN ERROR, NEVER A SKIP: every clone fails the job
+  # when it fails, and the driver refuses a missing entry point by name.
+  downstream:
+    name: downstream — reprobuild-ct-test-runner and reprobuild against this contract
+    runs-on: [self-hosted, linux, x64]
+    # Not measured on CI yet. Measured on a warm Linux workstation store: both
+    # dev shells realise in seconds, the ct-test-runner suite takes about four
+    # minutes and the reprobuild steps about two. A cold runner realises both
+    # dev shells (reprobuild's is large) first.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # setup-dev-env gives later git calls a credential; a second
+          # persisted one makes GitHub refuse the request ("Duplicate header").
+          persist-credentials: false
+
+      - name: Mint installation token for the consumer clones
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Clone the consumers at the head of their dev
+        # Beside this checkout, where ci/downstream-consumers.sh looks for them.
+        id: consumers
+        uses: metacraft-labs/metacraft-github-actions/git-auth@dev
+        with:
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          working-directory: ${{ github.workspace }}
+          run: |
+            set -euo pipefail
+            parent="$(cd .. && pwd)"
+            for repo in reprobuild-ct-test-runner reprobuild; do
+              dir="${parent}/${repo}"
+              rev="$(git ls-remote "https://github.com/metacraft-labs/${repo}" refs/heads/dev | cut -f1)"
+              [[ "${rev}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve ${repo}@dev (got '${rev}')"; exit 1; }
+              rm -rf "${dir}"
+              git init -q "${dir}"
+              git -C "${dir}" remote add origin "https://github.com/metacraft-labs/${repo}"
+              git -C "${dir}" fetch -q --depth 1 origin "${rev}"
+              git -C "${dir}" -c advice.detachedHead=false checkout -q FETCH_HEAD
+              got="$(git -C "${dir}" rev-parse HEAD)"
+              [ "${got}" = "${rev}" ] || { echo "::error::fetched ${repo} ${got}, not ${rev}"; exit 1; }
+              echo "${repo}@dev = ${got}"
+              echo "- consumer \`${repo}\` at \`${got}\` (dev head)" >> "${GITHUB_STEP_SUMMARY}"
+            done
+            echo "- adapters under test: \`${GITHUB_SHA}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Setup dev env (Nix and the job's credentials)
+        # No sibling is cloned here: the consumers are the dev heads cloned
+        # above, not lock-pinned siblings. This repository is listed only to
+        # keep the list non-empty (clone-siblings skips an entry naming the
+        # triggering repository; an empty list would fall back to
+        # .github/sibling-repos and clone ../reprobuild at the locked pin over
+        # the dev head).
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          # With the App's id and key the credential broker re-mints the Nix
+          # GitHub credential if realising reprobuild's dev shell outlives the
+          # token's hour.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+          siblings: |
+            reprobuild-test-adapters
+
+      - name: The lane sees the contract under test (mutation control)
+        # Runs the driver against a copy of this checkout whose `TestRunner`
+        # contract is broken, and requires every consumer to fail on it. A
+        # lane that resolved the contract from anywhere but the commit under
+        # test would pass here, so this step is what makes the next one mean
+        # anything.
+        shell: bash
+        run: bash tests/test_downstream_lane.sh
+
+      - name: Run the consumers against this contract
+        # The driver's TEST-COUNTS line is the last line of this step's log.
+        shell: bash
+        run: bash ci/downstream-consumers.sh

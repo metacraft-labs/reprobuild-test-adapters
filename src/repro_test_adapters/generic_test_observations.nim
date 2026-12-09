@@ -124,21 +124,30 @@ type
     stderrLen*: int
     stderrKnown*: bool
 
+  TestExecutionLadder* = typeof(testExecutionMigrations())
+    ## The ladder in whatever form the shared module declares it. RunQuota
+    ## now takes an extension's ladder as DATA (typed steps from which it
+    ## composes the DDL itself) and refuses SQL text, and ``ct_test_interface``
+    ## moves from the one form to the other in the same change. Taking the
+    ## type from the shared proc, instead of naming either form, keeps this
+    ## package building against the reprobuild revision it pins and against
+    ## the one that declares data, so neither repository has to land first.
+
   TestExecutionDeclaration* = object
-    ## The registry triple plus its DDL ladder, exactly as RunQuota's
+    ## The registry triple plus its ladder, exactly as RunQuota's
     ## ``declareExtension`` wants them, and composed only from the shared
     ## constants.
     extensionId*: string
     owner*: string
     schemaVersion*: int64
-    migrations*: seq[string]
+    steps*: TestExecutionLadder
 
 static:
-  # THE ENUM AND THE DDL CANNOT DRIFT. The table's ``check`` constraint is
-  # generated from ``TestExecutionStatuses``; an eighth enum member, or a
-  # renamed one, would be refused by the store at run time with every row
-  # lost and nothing anywhere to say so. Caught here instead, at compile
-  # time, in the package that produces the value.
+  # THE ENUM AND THE LADDER CANNOT DRIFT. The table's ``check`` constraint
+  # on ``status`` allows exactly ``TestExecutionStatuses``; an eighth enum
+  # member, or a renamed one, would be refused by the store at run time
+  # with every row lost and nothing anywhere to say so. Caught here instead,
+  # at compile time, in the package that produces the value.
   for status in TestOutcomeStatus:
     var found = false
     for allowed in TestExecutionStatuses:
@@ -168,7 +177,12 @@ proc testExecutionDeclaration*(): TestExecutionDeclaration =
     extensionId: TestExecutionExtensionId,
     owner: TestExecutionExtensionOwner,
     schemaVersion: TestExecutionSchemaVersion,
-    migrations: testExecutionMigrations())
+    steps: testExecutionMigrations())
+
+template migrations*(declaration: TestExecutionDeclaration): TestExecutionLadder =
+  ## The ladder under the field's former name, for a consumer built before
+  ## the declaration called it ``steps``.
+  declaration.steps
 
 proc testExecutionRowColumns*(): seq[string] =
   ## The column names, in the order ``testExecutionRow`` builds values.

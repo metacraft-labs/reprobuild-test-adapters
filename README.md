@@ -31,8 +31,8 @@ reprobuild-test-adapters    (this package)
 
 `generic_test_observations` imports **`ct_test_interface`** — reprobuild's
 leaf contract package — for the `ext_test_execution` registry triple
-(`extension_id`, `owner`, `schema_version`), its DDL ladder and its column
-order.
+(`extension_id`, `owner`, `schema_version`), its migration ladder and its
+column order.
 
 That triple is shared by every runner that writes RunQuota's generic test
 layer. Copying it here instead would be a defect **RunQuota cannot detect**:
@@ -44,19 +44,26 @@ healthily, from the other runner's table. The import forecloses the drift
 rather than testing for it.
 
 `ct_test_interface` is not the reprobuild **engine** — its content is
-import-free data and its `.nimble` requires nothing but Nim — so the edge
-closes no cycle. It is resolved by `config.nims` from `$REPROBUILD_SRC` or a
-sibling `../reprobuild` checkout, mirroring how reprobuild resolves this
-package in the other direction. It is deliberately **not** a nimble
-`requires`, because `ct_test_interface` is a directory of another repository
-rather than a published package.
+data and its `.nimble` requires nothing but Nim — so the edge closes no
+cycle. `config.nims` resolves it from `$REPROBUILD_SRC` or a sibling
+`../reprobuild` checkout, mirroring how reprobuild resolves this package in
+the other direction. It is deliberately **not** a nimble `requires`, because
+`ct_test_interface` is a directory of another repository rather than a
+published package.
+
+Its migration ladders are RunQuota's ladder data: RunQuota composes an
+extension table's SQL from a list of steps, and no product writes SQL. So
+`ct_test_interface` imports RunQuota's `runquota_ladder`, which depends on
+nothing but the Nim standard library. `config.nims` resolves it the same way,
+from `$RUNQUOTA_SRC` or a sibling `../runquota` checkout.
 
 The cost, stated plainly: **this repository's test suite now needs a
-`reprobuild` checkout beside it.** Without one, the package's own modules do
-not compile — by design, since a missing shared constant must not degrade into
-a locally-invented one.
+`reprobuild` checkout and a `runquota` checkout beside it.** Without them,
+the package's own modules do not compile — by design, since a missing shared
+constant must not degrade into a locally-invented one.
 
-RunQuota's client is deliberately **not** a dependency. The adapters here
+RunQuota's client is deliberately **not** a dependency: `runquota_ladder`
+holds only the ladder's data types and its composer. The adapters here
 produce declaration and row _values_; writing them over RQSP is the host's
 job (reprobuild's `repro_generic_test_recorder`). Linking the observation
 transport into this package would impose it on every adapter that only wanted
@@ -97,6 +104,34 @@ for outcome in run.outcomes:
   assert outcome.recordable()          # every not-null column is filled
   let cells = testExecutionRow(outcome) # positionally matched to
                                         # testExecutionRowColumns()
+```
+
+## Tests
+
+Every file under `tests/` runs in CI (`.github/workflows/ci-reprobuild.yml`).
+The Nim suites are `AdapterTestSpec` entries in `repro.nim`, run by
+`repro test`; the scripts are workflow steps on the Linux legs. None is
+manual-only. `tests/test_every_test_is_scheduled.py` fails when a file under
+`tests/` is run by neither, so a new test must be scheduled when it is added.
+
+## Downstream lane
+
+Both consumers compile against this package, so a change here is tested
+against them before it lands. The `downstream` job in
+`.github/workflows/ci-reprobuild.yml` clones `reprobuild-ct-test-runner` and
+`reprobuild` at the head of their `dev` branches and runs
+`ci/downstream-consumers.sh`. The script runs the ct-test-runner suite and
+reprobuild's tests and programs that use the contract, each in that
+repository's own development shell, with the contract taken from this
+checkout. `tests/test_downstream_lane.sh` checks that the job is wired up. It
+then runs the script against a copy with `newTestRunner` renamed, and each
+consumer must fail on it.
+
+To run the lane locally, put the two consumers beside this checkout and run:
+
+```sh
+ci/downstream-consumers.sh            # both consumers; --only <consumer> for one
+tests/test_downstream_lane.sh         # wiring and the broken-contract control
 ```
 
 ## License
