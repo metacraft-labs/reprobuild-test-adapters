@@ -84,6 +84,11 @@ jobs:
   reprobuild:
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     needs: engine_pin
+    # The macOS and Windows legs do not use the pin engine_pin reads (they
+    # install their setup checkout's own pin, as before), so they run whatever
+    # that job did. The Linux legs require it: their first step fails them
+    # when it did not succeed.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +110,23 @@ jobs:
             runner: [self-hosted, windows, arm64]
     runs-on: ${{ matrix.runner }}
     steps:
+      # A Linux leg runs only the revision the engine_pin job read. Without it
+      # setup-dev-env would receive an empty repro-build-pin and read the pin
+      # itself: the second read this workflow removes. So the leg fails here,
+      # saying why, before anything else runs.
+      - name: Require the engine pin (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        env:
+          ENGINE_PIN_RESULT: ${{ needs.engine_pin.result }}
+          ENGINE_PIN: ${{ needs.engine_pin.outputs.rev }}
+        run: |
+          if [ "${ENGINE_PIN_RESULT}" != success ] || ! [[ "${ENGINE_PIN}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the engine_pin job ended '${ENGINE_PIN_RESULT}' and handed '${ENGINE_PIN}'; a Linux leg runs only the pin that job read and never falls back to setup-dev-env's own read of it"
+            exit 1
+          fi
+          echo "engine pin: ${ENGINE_PIN}"
+
       - uses: actions/checkout@v4
 
       - name: Capture actual initialized checkout Git templates
