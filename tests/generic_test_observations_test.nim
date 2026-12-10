@@ -134,6 +134,64 @@ suite "M20 the generic declaration is shared, not copied":
     check knownValues[columns.find("duration_ms")].number == 0
     check knownValues[columns.find("suite")].kind == ockText
 
+  test "every given figure lands in its own column, unaltered":
+    # Every field distinct, so a value written into its neighbour's column
+    # (or replaced by a constant) shows up as a mismatch by name.
+    let outcome = TestOutcome(testId: "case-id", suite: "suite-name",
+      status: tsFail, durationMs: 12, durationKnown: true, attempt: 2,
+      retryOf: "earlier-run", errorMessage: "boom", skipReason: "why-skipped",
+      stdoutLen: 7, stdoutKnown: true, stderrLen: 9, stderrKnown: true)
+    let columns = testExecutionRowColumns()
+    let values = testExecutionRow(outcome)
+    template cell(name: string): ObservationCell = values[columns.find(name)]
+    for (name, text) in [("test_id", "case-id"), ("suite", "suite-name"),
+                         ("status", "fail"), ("retry_of", "earlier-run"),
+                         ("error_message", "boom"),
+                         ("skip_reason", "why-skipped")]:
+      checkpoint("text column " & name)
+      check cell(name).kind == ockText
+      check cell(name).text == text
+    for (name, number) in [("duration_ms", 12'i64), ("attempt", 2'i64),
+                           ("stdout_len", 7'i64), ("stderr_len", 9'i64)]:
+      checkpoint("int column " & name)
+      check cell(name).kind == ockInt
+      check cell(name).number == number
+
+  test "each output size is known or absent on its own":
+    # A runner that captured only stdout knows stdout's size and NOT
+    # stderr's; the unknown one stays NULL whatever the other says.
+    let columns = testExecutionRowColumns()
+    let onlyStdout = TestOutcome(testId: "a", attempt: 1, status: tsPass,
+      stdoutLen: 4, stdoutKnown: true)
+    var values = testExecutionRow(onlyStdout)
+    check values[columns.find("stdout_len")].kind == ockInt
+    check values[columns.find("stderr_len")].kind == ockNull
+    let onlyStderr = TestOutcome(testId: "a", attempt: 1, status: tsPass,
+      stderrLen: 4, stderrKnown: true)
+    values = testExecutionRow(onlyStderr)
+    check values[columns.find("stdout_len")].kind == ockNull
+    check values[columns.find("stderr_len")].kind == ockInt
+    check values[columns.find("stderr_len")].number == 4
+
+  test "an outcome missing a required fact is not recordable":
+    # The converse of the gate above: ``recordable`` answers false when a
+    # not-null column could not be filled, so the host does not send a row
+    # the store will refuse in silence.
+    check not TestOutcome(testId: "", attempt: 1, status: tsPass).recordable()
+    check not TestOutcome(testId: "a", attempt: 0, status: tsPass).recordable()
+    check not TestOutcome(testId: "", attempt: 0, status: tsPass).recordable()
+    # A retry is a later attempt, and still recordable.
+    check TestOutcome(testId: "a", attempt: 2, status: tsFail).recordable()
+
+  test "the former field name reads the declaration's own ladder":
+    # ``migrations`` is the same field under its old name, not a second
+    # copy of the shared ladder: a declaration whose steps were replaced
+    # answers with the replacement.
+    var declaration = testExecutionDeclaration()
+    declaration.steps = default(TestExecutionLadder)
+    check declaration.migrations.len == 0
+    check sameLadder(declaration.migrations, declaration.steps)
+
 suite "M20 the TAP adapter is a runner of this package's own contract":
 
   test "tapTestRunner is a complete, named, non-CodeTracer runner":
