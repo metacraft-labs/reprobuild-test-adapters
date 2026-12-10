@@ -21,8 +21,60 @@ on:
     branches: [main, dev, stable]
 
 jobs:
+  # THE ENGINE PIN, READ ONCE. The Reprobuild engine is the fleet pin,
+  # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions, read
+  # through that repository's mutable `dev` branch. Reading the branch twice
+  # (once here, once by setup-dev-env@dev's own default) can see two pins when
+  # `dev` moves in between, and setup then refuses the package bound to the
+  # first: a red run that says nothing about the engine. So `dev` is resolved
+  # once, here, to the commit it locks, the pin is evaluated at that commit,
+  # and both are logged. Every later consumer (setup-dev-env's
+  # `repro-build-pin`, the Linux engine build and its receipt check) takes
+  # this job's `rev`; nothing else in this workflow reads the pin.
+  engine_pin:
+    name: engine pin — metacraft-github-actions dev, resolved once
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    outputs:
+      rev: ${{ steps.resolve.outputs.rev }}
+      source-commit: ${{ steps.resolve.outputs.source-commit }}
+    steps:
+      - name: Mint installation token for the pin fetch
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      # The pin's flake has no inputs and nothing is built, so no substituter
+      # is configured.
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+
+      - name: Resolve dev once and read the engine pin at that commit
+        id: resolve
+        shell: bash
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.ci_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # --refresh: a runner's cached resolution of `dev` can be an hour old.
+          metadata="$RUNNER_TEMP/engine-pin-source.json"
+          nix flake metadata --json --refresh github:metacraft-labs/metacraft-github-actions/dev > "$metadata"
+          locked() { nix eval --raw --impure --expr "(builtins.fromJSON (builtins.readFile \"$metadata\")).locked.$1"; }
+          test "$(locked owner)/$(locked repo)" = metacraft-labs/metacraft-github-actions
+          source_commit="$(locked rev)"
+          [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]
+          rev="$(nix eval --raw "github:metacraft-labs/metacraft-github-actions/$source_commit#pins.reprobuild.rev")"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "engine pin: reprobuild $rev (pins/reprobuild.json at metacraft-labs/metacraft-github-actions $source_commit, dev resolved once)"
+          echo "- engine pin: reprobuild \`$rev\` (pins/reprobuild.json at metacraft-github-actions \`$source_commit\`)" >> "$GITHUB_STEP_SUMMARY"
+          printf 'rev=%s\n' "$rev" >> "$GITHUB_OUTPUT"
+          printf 'source-commit=%s\n' "$source_commit" >> "$GITHUB_OUTPUT"
+
   reprobuild:
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
+    needs: engine_pin
     strategy:
       fail-fast: false
       matrix:
@@ -80,14 +132,17 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       # The Linux legs run the fleet-pinned engine as its exact Nix package and
-      # record its identities here. setup-dev-env receives the same store path
-      # as `repro-package` below, so it builds no second engine.
+      # record its identities here. setup-dev-env receives the same revision
+      # as `repro-build-pin` and the same store path as `repro-package` below,
+      # so it reads no pin of its own and builds no second engine.
       - name: Bind the fleet-pinned Linux Repro package
         id: linux_runtime
         if: matrix.os == 'linux'
         shell: bash
         env:
           NIX_CONFIG: access-tokens = github.com=${{ steps.ci_token.outputs.token }}
+          ENGINE_PIN: ${{ needs.engine_pin.outputs.rev }}
+          ENGINE_PIN_SOURCE: ${{ needs.engine_pin.outputs.source-commit }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -100,17 +155,20 @@ jobs:
           receipt_python="$receipt_python_out/bin/python3"
           "$receipt_python" -c 'import json,sys; print(sys.version)'
           # The engine that runs `repro build`/`repro test` on this lane is the
-          # fleet pin, the revision setup-dev-env@dev installs by default
-          # (its pins/reprobuild.json), not the ../reprobuild sibling's. This
-          # step runs before setup-dev-env, so it reads the pin from the same
-          # ref; setup-dev-env admits the package only if it is that pin's.
-          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/dev#pins.reprobuild.rev)"
+          # fleet pin as the engine_pin job read it (one read of `dev`, at the
+          # commit it resolved to), not the ../reprobuild sibling's revision.
+          # setup-dev-env receives this revision as `repro-build-pin` and admits
+          # the package only if it is this revision's.
+          repro_rev="$ENGINE_PIN"
           [[ "$repro_rev" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ENGINE_PIN_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          echo "engine pin: reprobuild $repro_rev (pins/reprobuild.json at metacraft-labs/metacraft-github-actions $ENGINE_PIN_SOURCE)"
           package_json="$RUNNER_TEMP/adapters-own-repro-package.json"
           nix build --no-link --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev#reprobuild" > "$package_json"
           package="$("$receipt_python" -c 'import json,sys; x=json.load(open(sys.argv[1])); assert len(x)==1; print(x[0]["outputs"]["out"])' "$package_json")"
           receipt="$RUNNER_TEMP/adapters-repro-runtime-receipt"
           mkdir "$receipt"
+          printf 'rev=%s\nsource-commit=%s\n' "$repro_rev" "$ENGINE_PIN_SOURCE" > "$receipt/engine-pin.txt"
           printf '%s\n' "$receipt_python_out" > "$receipt/python-output.txt"
           nix path-info --derivation "$receipt_python_out" > "$receipt/python-derivation.txt"
           sha256sum "$receipt_python" > "$receipt/python-executable.sha256"
@@ -162,41 +220,52 @@ jobs:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # The Reprobuild engine is the fleet pin, the action's default:
-          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
-          # built against the bootstrap libraries that pinned revision locks.
-          # The Linux legs hand in the Nix package of that revision bound
-          # above, which setup admits only as that pinned flake's own package
-          # output; the other legs install the pin themselves (Windows ARM64
-          # as x64 under emulation). tests/test_ci_engine_reads_committed_lock.py
-          # refuses an override.
+          # The Reprobuild engine is the fleet pin: `pins/reprobuild.json` in
+          # metacraft-labs/metacraft-github-actions, built against the
+          # bootstrap libraries that pinned revision locks. The Linux legs hand
+          # in the revision the engine_pin job read (so setup reads no second
+          # pin, which a moved `dev` could make a different one) and the Nix
+          # package of that revision bound above, which setup admits only as
+          # that revision's own package output. The other legs install the pin
+          # of the setup-dev-env checkout themselves (Windows ARM64 as x64
+          # under emulation). tests/test_ci_engine_reads_committed_lock.py
+          # accepts this hand-off and refuses any other override.
           # This engine is independent of the ../reprobuild sibling, which is a
           # source dependency (ct_test_interface) at the revision repro.lock pins.
+          repro-build-pin: ${{ matrix.os == 'linux' && needs.engine_pin.outputs.rev || '' }}
           repro-package: ${{ steps.linux_runtime.outputs.package }}
           gh-token: ${{ steps.ci_token_setup.outputs.token }}
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the pinned engine
-        # setup-dev-env reports the engine it installed. It is the pin, not an
-        # override; on Linux it is the package bound above, and a source build
-        # is a clean checkout of that commit. Windows may install the pin
-        # prerelease, which has no checkout.
+        # setup-dev-env reports the engine it installed. On Linux it is the
+        # package bound above, installed as the handed-in pin revision, which
+        # setup reports as origin `override` because the caller named it; it
+        # must be exactly the revision the engine_pin job read. Elsewhere it is
+        # setup's own pin, not an override, and a source build is a clean
+        # checkout of that commit. Windows may install the pin prerelease,
+        # which has no checkout.
         shell: bash
         env:
           REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
           REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
           REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
           BOUND_REV: ${{ steps.linux_runtime.outputs.rev }}
+          ENGINE_PIN: ${{ needs.engine_pin.outputs.rev }}
         run: |
           set -euo pipefail
           echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
           [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
-          test "${REPRO_ORIGIN}" = pin
           if [ "${RUNNER_OS}" = Linux ]; then
+            test "${REPRO_ORIGIN}" = override
             test "${REPRO_INSTALL_SOURCE}" = package
+            test "${REPRO_COMMIT}" = "${ENGINE_PIN}"
             test "${REPRO_COMMIT}" = "${BOUND_REV}"
-          elif [ "${REPRO_INSTALL_SOURCE}" = source ] && [ "${RUNNER_OS}" != Windows ]; then
+          else
+            test "${REPRO_ORIGIN}" = pin
+          fi
+          if [ "${REPRO_INSTALL_SOURCE}" = source ] && [ "${RUNNER_OS}" != Windows ]; then
             test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
             test -z "$(git -C .reprobuild-src status --porcelain)"
           fi
@@ -280,6 +349,15 @@ jobs:
         if: matrix.os == 'linux'
         shell: bash
         run: python3 tests/test_recipe_declares_its_siblings.py
+
+      - name: Verify the engine pin is read once
+        # The engine_pin job above is this workflow's only read of the fleet
+        # pin, at the commit it resolved `dev` to, and every setup-dev-env
+        # step receives that revision; a second read could see a moved `dev`.
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          "$REPROBUILD_BOOTSTRAP_PYTHON" tests/test_ci_engine_pin_resolved_once.py
 
       - name: Verify every test file is run by CI
         # A file under tests/ that no workflow step and no repro.nim
@@ -440,6 +518,7 @@ jobs:
   downstream:
     name: downstream — reprobuild-ct-test-runner and reprobuild against this contract
     runs-on: [self-hosted, linux, x64]
+    needs: engine_pin
     # Not measured on CI yet. Measured on a warm Linux workstation store: both
     # dev shells realise in seconds, the ct-test-runner suite takes about four
     # minutes and the reprobuild steps about two. A cold runner realises both
@@ -506,6 +585,11 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+          # The nix flavor installs no `repro` today. Should setup ever install
+          # one here (a sibling strategy that provisions through the lock), it
+          # is the revision the engine_pin job read, not a second read of the
+          # pin.
+          repro-build-pin: ${{ needs.engine_pin.outputs.rev }}
           siblings: |
             reprobuild-test-adapters
 
