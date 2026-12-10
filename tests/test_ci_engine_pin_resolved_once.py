@@ -23,7 +23,11 @@ mocked. It passes when:
      evaluated pin, in the same job, or its job's output
      (`needs.<job>.outputs.<o>`) in a job that needs it; a matrix job may
      guard it to its Linux legs (`matrix.os == 'linux' && ... || ''`), whose
-     other legs then install setup's own pin.
+     other legs then install setup's own pin. Those legs must run when the
+     reading job fails (the job's `if:` runs it whatever its needs did), and a
+     job that runs then must fail every leg taking the pin, before setup, when
+     the reading job did not succeed or handed nothing: a Linux leg never falls
+     back to setup's own read of the pin.
 Control: the workflow parses and names setup-dev-env at least once, so a
 failure is about the pin, not a missing file.
 
@@ -292,6 +296,48 @@ def handoff_findings(text):
                             "than the step that read the pin")
         elif setup_job != job and job not in job_needs(text, setup_job):
             failures.append(f"{where} receives the pin from job {job}, which its job does not need")
+        elif setup_job != job:
+            failures.extend(leg_findings(text, steps, job, setup_job, setup, expression))
+    return failures
+
+
+def runs_whatever_needs_did(condition):
+    """Whether a job `if:` runs the job even when a job it needs failed."""
+    return bool(condition) and bool(re.search(r"\b(?:always|cancelled|failure)\(\)", condition))
+
+
+def leg_findings(text, steps, job, setup_job, setup, expression):
+    """A job taking the pin from JOB must not skip legs that do not use it,
+    and must not let a leg that does use it run without it.
+
+    A Linux-guarded hand-off means the job has other legs, which install
+    setup's own pin and so must run when JOB fails: the job's `if:` must not
+    be skipped on a failed need. A job that runs when JOB failed must, before
+    its setup step, fail every leg that takes the pin when JOB did not succeed
+    or its output is empty: a step (unguarded, or guarded to the Linux legs)
+    that reads `needs.JOB.result` and the handed-in output and exits 1.
+    Otherwise setup receives an empty value and reads its own pin."""
+    failures = []
+    condition = job_key(text, setup_job, "if")[0]
+    guarded = expression.startswith("matrix.os == 'linux' && ")
+    if guarded and not runs_whatever_needs_did(condition):
+        failures.append(f"job {setup_job} skips its non-Linux legs, which do not use the pin, "
+                        f"when job {job} fails")
+    if not runs_whatever_needs_did(condition):
+        return failures
+    handed = re.search(r"needs\.[\w-]+\.outputs\.[\w-]+", expression)[0]
+    job_steps = [step for name, step in steps if name == setup_job]
+    before = job_steps[:next(i for i, step in enumerate(job_steps) if step is setup)]
+    for step in before:
+        gate = step_key(step, "if")
+        body = [line for line in step if not line.strip().startswith("#")]
+        if (gate in (None, "matrix.os == 'linux'", "${{ matrix.os == 'linux' }}")
+                and any(f"needs.{job}.result" in line for line in body)
+                and any(handed in line for line in body)
+                and any(re.search(r"\bexit\s+1\b", line) for line in body)):
+            return failures
+    failures.append(f"a leg of job {setup_job} that takes the pin can run without it: no step "
+                    f"before setup fails it when job {job} did not succeed")
     return failures
 
 
@@ -336,10 +382,18 @@ jobs:
           repro-build-pin: ${{ steps.resolve.outputs.rev }}
   reprobuild:
     needs: engine_pin
+    if: ${{ !cancelled() }}
     strategy:
       matrix:
         os: [linux, macos]
     steps:
+      - name: Require the engine pin
+        if: matrix.os == 'linux'
+        env:
+          RESULT: ${{ needs.engine_pin.result }}
+          PIN: ${{ needs.engine_pin.outputs.rev }}
+        run: |
+          [ "$RESULT" = success ] && [ -n "$PIN" ] || { echo "::error::no engine pin"; exit 1; }
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
@@ -378,7 +432,7 @@ SELF_CHECK_BROKEN = (
     ("  downstream:\n    needs: [engine_pin]\n", "  downstream:\n",
      "the setup-dev-env step of job downstream receives the pin from job engine_pin, "
      "which its job does not need"),
-    ("    needs: engine_pin\n    strategy:", "    needs: other\n    strategy:",
+    ("    needs: engine_pin\n    if:", "    needs: other\n    if:",
      "the setup-dev-env step of job reprobuild receives the pin from job engine_pin, "
      "which its job does not need"),
     # A Linux guard in a job with no matrix is always false.
@@ -390,6 +444,20 @@ SELF_CHECK_BROKEN = (
     ("        os: [linux, macos]\n", "        arch: [x64, arm64]\n",
      "the setup-dev-env step of job reprobuild receives repro-build-pin from somewhere other "
      "than the step that read the pin"),
+    # The non-Linux legs are skipped when engine_pin fails.
+    ("    if: ${{ !cancelled() }}\n", "",
+     "job reprobuild skips its non-Linux legs, which do not use the pin, when job engine_pin fails"),
+    # A Linux leg runs on when engine_pin failed, and setup reads its own pin.
+    ("          [ \"$RESULT\" = success ] && [ -n \"$PIN\" ] || { echo \"::error::no engine pin\"; exit 1; }",
+     "          echo \"$RESULT $PIN\"",
+     "a leg of job reprobuild that takes the pin can run without it: no step before setup "
+     "fails it when job engine_pin did not succeed"),
+    ("        if: matrix.os == 'linux'\n        env:\n          RESULT", "        if: matrix.os == 'macos'\n        env:\n          RESULT",
+     "a leg of job reprobuild that takes the pin can run without it: no step before setup "
+     "fails it when job engine_pin did not succeed"),
+    ("          RESULT: ${{ needs.engine_pin.result }}\n", "",
+     "a leg of job reprobuild that takes the pin can run without it: no step before setup "
+     "fails it when job engine_pin did not succeed"),
     # Another guard, or another output of the right job.
     ("matrix.os == 'linux' && needs", "matrix.os == 'macos' && needs",
      "the setup-dev-env step of job reprobuild receives repro-build-pin from somewhere other "
