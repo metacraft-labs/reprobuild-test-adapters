@@ -28,15 +28,18 @@ jobs:
   # `dev` moves in between, and setup then refuses the package bound to the
   # first: a red run that says nothing about the engine. So `dev` is resolved
   # once, here, to the commit it locks, the pin is evaluated at that commit,
-  # and both are logged. Every later consumer (setup-dev-env's
-  # `repro-build-pin`, the Linux engine build and its receipt check) takes
-  # this job's `rev`; nothing else in this workflow reads the pin.
+  # and both are logged. Every Linux consumer (setup-dev-env's
+  # `repro-build-pin`, the engine build and its receipt check) and the
+  # downstream job's setup take this job's `rev`. The macOS and Windows legs
+  # still install the pin of the setup-dev-env checkout they run, one read
+  # each, as before.
   engine_pin:
     name: engine pin — metacraft-github-actions dev, resolved once
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
     outputs:
       rev: ${{ steps.resolve.outputs.rev }}
+      version: ${{ steps.resolve.outputs.version }}
       source-commit: ${{ steps.resolve.outputs.source-commit }}
     steps:
       - name: Mint installation token for the pin fetch
@@ -67,9 +70,15 @@ jobs:
           [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]
           rev="$(nix eval --raw "github:metacraft-labs/metacraft-github-actions/$source_commit#pins.reprobuild.rev")"
           [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-          echo "engine pin: reprobuild $rev (pins/reprobuild.json at metacraft-labs/metacraft-github-actions $source_commit, dev resolved once)"
-          echo "- engine pin: reprobuild \`$rev\` (pins/reprobuild.json at metacraft-github-actions \`$source_commit\`)" >> "$GITHUB_STEP_SUMMARY"
+          # The version the pin names, from the same commit: setup checks
+          # `repro --version` against it only for its own pin, so the Linux
+          # legs check it themselves for the handed-in revision.
+          version="$(nix eval --raw "github:metacraft-labs/metacraft-github-actions/$source_commit#pins.reprobuild.version")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]
+          echo "engine pin: reprobuild $rev, version $version (pins/reprobuild.json at metacraft-labs/metacraft-github-actions $source_commit, dev resolved once)"
+          echo "- engine pin: reprobuild \`$rev\` $version (pins/reprobuild.json at metacraft-github-actions \`$source_commit\`)" >> "$GITHUB_STEP_SUMMARY"
           printf 'rev=%s\n' "$rev" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           printf 'source-commit=%s\n' "$source_commit" >> "$GITHUB_OUTPUT"
 
   reprobuild:
@@ -241,8 +250,11 @@ jobs:
       - name: Assert the pinned engine
         # setup-dev-env reports the engine it installed. On Linux it is the
         # package bound above, installed as the handed-in pin revision, which
-        # setup reports as origin `override` because the caller named it; it
-        # must be exactly the revision the engine_pin job read. Elsewhere it is
+        # setup reports as origin `override` because the caller named it.
+        # setup-reprobuild admitted the package only as that revision's own
+        # output, and the reported commit is the revision it was handed, so
+        # the commit checks below guard the wiring; the version check is the
+        # one setup skips for a caller-named revision. Elsewhere it is
         # setup's own pin, not an override, and a source build is a clean
         # checkout of that commit. Windows may install the pin prerelease,
         # which has no checkout.
@@ -251,8 +263,10 @@ jobs:
           REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
           REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
           REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+          REPRO_VERSION: ${{ steps.dev-env.outputs.repro-version }}
           BOUND_REV: ${{ steps.linux_runtime.outputs.rev }}
           ENGINE_PIN: ${{ needs.engine_pin.outputs.rev }}
+          ENGINE_PIN_VERSION: ${{ needs.engine_pin.outputs.version }}
         run: |
           set -euo pipefail
           echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
@@ -262,6 +276,8 @@ jobs:
             test "${REPRO_INSTALL_SOURCE}" = package
             test "${REPRO_COMMIT}" = "${ENGINE_PIN}"
             test "${REPRO_COMMIT}" = "${BOUND_REV}"
+            test -n "${ENGINE_PIN_VERSION}"
+            test "${REPRO_VERSION}" = "${ENGINE_PIN_VERSION}"
           else
             test "${REPRO_ORIGIN}" = pin
           fi
