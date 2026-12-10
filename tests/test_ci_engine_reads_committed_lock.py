@@ -11,11 +11,16 @@ output of the `engine_pin` job, which resolves metacraft-github-actions' `dev`
 once to its locked commit (`nix flake metadata`) and evaluates the pin at that
 commit, and writes that evaluated value as `rev`, so setup reads no second,
 possibly moved, copy of it. The job passing it on must need `engine_pin`, and
-only a matrix job may guard it to its Linux legs; otherwise setup receives an
-empty value and reads its own pin. Any other `repro-build-pin` value, or that
-value where those conditions fail, is an override and is refused. `self_check()` runs this line-based workflow reader
-(the CI Python has no YAML library) over samples of the accepted hand-off and
-of each refused override before it reads the real workflows.
+only a job whose matrix has an `os` dimension may guard it to its Linux legs;
+otherwise setup receives an empty value and reads its own pin. Any other
+`repro-build-pin` value, or that value where those conditions fail, is an
+override and is refused.
+
+The workflow reader is line-based (the CI Python has no YAML library), and
+`self_check()` runs it over samples of the accepted hand-off and of each
+refused override before it reads the real workflows. It follows the pin's
+variable and the `rev` output by name; a later line that overwrites either is
+beyond it, and is left to review and the receipt check at run time.
 
 The revision is `--revision` (CI passes setup-dev-env's `repro-commit`
 output), or else the `rev` of `--pin` (default: the sibling
@@ -90,7 +95,7 @@ def is_structure(line):
 def expression(value):
     """The `${{ }}` expression of an inline YAML value, whitespace collapsed;
     None for anything else (a literal is never the hand-off)."""
-    value = re.sub(r'\s+#.*$', '', value).strip()
+    value = re.sub(r'\s+#.*$', '', value).strip().strip('\'"')
     match = re.fullmatch(r'\$\{\{(.*)\}\}', value)
     return ' '.join(match[1].split()) if match else None
 
@@ -105,7 +110,7 @@ def job_lines(lines, job):
         if indent_of(line) == 0:
             in_jobs = line.rstrip() == 'jobs:'
             continue
-        if in_jobs and start is None and re.fullmatch(r'\s+' + re.escape(job) + r':\s*', line):
+        if in_jobs and start is None and re.fullmatch(r'\s+' + re.escape(job) + r':\s*(?:#.*)?', line):
             start = i
             job_indent = indent_of(line)
             continue
@@ -196,7 +201,8 @@ def job_of(text, offset):
         if in_jobs and column is None:
             column = indent_of(line)
         if in_jobs and indent_of(line) == column:
-            name = line.strip().rstrip(':')
+            key = re.match(r'\s*([\w-]+):', line)
+            name = key[1] if key else None
     return name, job_lines(text.splitlines(), name) if name else []
 
 
@@ -221,6 +227,29 @@ def job_needs_handoff(job):
     return False
 
 
+def has_os_matrix(job):
+    """Whether the job's `strategy:` has a `matrix:` with an `os` dimension,
+    so that a `matrix.os == 'linux'` guard can be true."""
+    lines = [l for l in job if is_structure(l)]
+    if len(lines) < 2:
+        return False
+    column = indent_of(lines[1])
+    for i, line in enumerate(lines):
+        if re.fullmatch(r'\s*strategy:\s*(?:#.*)?', line) and indent_of(line) == column:
+            matrix = None
+            for child in lines[i + 1:]:
+                if indent_of(child) <= column:
+                    return False
+                if matrix is None:
+                    if re.fullmatch(r'\s+matrix:.*', child) and indent_of(child) == column + 2:
+                        matrix = indent_of(child)
+                elif indent_of(child) <= matrix:
+                    return False
+                elif re.match(r'\s*(?:-\s+)?os:', child):
+                    return True
+    return False
+
+
 def workflow_refusals(name, text):
     """Why the workflow NAME chooses an engine other than the pin, if it does."""
     refusals = []
@@ -235,9 +264,9 @@ def workflow_refusals(name, text):
                 elif not job_needs_handoff(lines):
                     refusals.append(f'{name}: job {job} hands {HANDOFF} to repro-build-pin '
                                     f'but does not need {HANDOFF_JOB}, so setup receives nothing')
-                elif value != HANDOFF and not any(re.fullmatch(r'\s+matrix:.*', l) for l in lines):
+                elif value != HANDOFF and not has_os_matrix(lines):
                     refusals.append(f'{name}: job {job} guards the hand-off to Linux legs '
-                                    'but has no matrix, so setup receives nothing')
+                                    'but has no os matrix, so setup receives nothing')
                 continue
             refusals.append(f'{name} overrides the pinned engine with {setting}:{match[1]}')
     bound = sorted(set(re.findall(r'github:metacraft-labs/reprobuild/([0-9a-f]{40})', text)))
@@ -306,6 +335,8 @@ SELF_CHECK_REFUSED = (
         '    needs: engine_pin\n    strategy:', '    strategy:')),
     ('the hand-off in a job whose needs list lacks engine_pin', SELF_CHECK_HANDOFF.replace(
         '      - engine_pin\n', '      - build\n')),
+    ('the Linux-guarded hand-off in a matrix with no os dimension', SELF_CHECK_HANDOFF.replace(
+        '        os: [linux, macos]\n', '        arch: [x64, arm64]\n')),
     ('the Linux-guarded hand-off in a job with no matrix', SELF_CHECK_HANDOFF.replace(
         HANDOFF_LINE, "          repro-build-pin: ${{ matrix.os == 'linux' && "
         "needs.engine_pin.outputs.rev || '' }}\n")),

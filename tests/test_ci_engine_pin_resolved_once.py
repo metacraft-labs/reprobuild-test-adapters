@@ -28,6 +28,9 @@ Control: the workflow parses and names setup-dev-env at least once, so a
 failure is about the pin, not a missing file.
 
 The workflow reader is line-based because the CI Python has no YAML library.
+It follows one data path by name (the variable the pin is evaluated into, the
+output written from it); a later line that overwrites that variable or output
+is beyond it, and is left to review and the live receipt check.
 `self_check()` runs every check over a sample of the old single-step layout
 (it must fail with the three findings above), of the resolved hand-off (it
 must pass) and of each way the hand-off can be broken, before it reads the
@@ -110,7 +113,7 @@ def jobs_and_steps(text):
         if not in_jobs:
             continue
         if job is None or indent <= job_indent:
-            match = re.fullmatch(r"(\s+)([\w-]+):\s*", line)
+            match = re.fullmatch(r"(\s+)([\w-]+):\s*(?:#.*)?", line)
             if match:
                 job, job_indent, steps_indent = match[2], len(match[1]), None
             continue
@@ -140,7 +143,7 @@ def job_lines(text, job):
         if indent == 0:
             in_jobs = line.rstrip() == "jobs:"
             continue
-        if in_jobs and start is None and re.fullmatch(r"\s+" + re.escape(job) + r":\s*", line):
+        if in_jobs and start is None and re.fullmatch(r"\s+" + re.escape(job) + r":\s*(?:#.*)?", line):
             start, job_indent = i, indent
     return lines[start:] if start is not None else []
 
@@ -185,8 +188,20 @@ def job_needs(text, job):
             if re.match(r"\s*-\s", child)}
 
 
-def job_has_matrix(text, job):
-    return any(re.fullmatch(r"\s+matrix:.*", line) for line in job_key(text, job, "strategy")[1])
+def job_has_os_matrix(text, job):
+    """Whether JOB's `strategy.matrix` has an `os` dimension, so that a
+    `matrix.os == 'linux'` guard can be true."""
+    children = job_key(text, job, "strategy")[1]
+    at = next((i for i, line in enumerate(children) if re.fullmatch(r"\s+matrix:.*", line)), None)
+    if at is None:
+        return False
+    column = indent_of(children[at])
+    for line in children[at + 1:]:
+        if indent_of(line) <= column:
+            break
+        if re.match(r"\s*(?:-\s+)?os:", line):
+            return True
+    return False
 
 
 def step_key(step, key):
@@ -264,11 +279,12 @@ def handoff_findings(text):
             continue
         values = [re.sub(r"\s+#.*$", "", line.split("repro-build-pin:", 1)[1]).strip()
                   for line in setup if line.strip().startswith("repro-build-pin:")]
-        expression = re.fullmatch(r"\$\{\{(.*)\}\}", values[0]) if len(values) == 1 else None
+        value = values[0].strip("'\"") if len(values) == 1 else ""
+        expression = re.fullmatch(r"\$\{\{(.*)\}\}", value)
         expression = " ".join(expression[1].split()) if expression else ""
         refs = own if setup_job == job else elsewhere
         accepted = set(refs)
-        if job_has_matrix(text, setup_job):
+        if job_has_os_matrix(text, setup_job):
             accepted |= {f"matrix.os == 'linux' && {r} || ''" for r in refs}
         where = f"the {action[1]} step of job {setup_job}"
         if expression not in accepted:
@@ -369,6 +385,10 @@ SELF_CHECK_BROKEN = (
     ("repro-build-pin: ${{ needs.engine_pin.outputs.rev }}  # the hand-off",
      "repro-build-pin: ${{ matrix.os == 'linux' && needs.engine_pin.outputs.rev || '' }}",
      "the setup-dev-env step of job downstream receives repro-build-pin from somewhere other "
+     "than the step that read the pin"),
+    # A Linux guard in a matrix with no os dimension is always false.
+    ("        os: [linux, macos]\n", "        arch: [x64, arm64]\n",
+     "the setup-dev-env step of job reprobuild receives repro-build-pin from somewhere other "
      "than the step that read the pin"),
     # Another guard, or another output of the right job.
     ("matrix.os == 'linux' && needs", "matrix.os == 'macos' && needs",

@@ -367,9 +367,11 @@ jobs:
         run: python3 tests/test_recipe_declares_its_siblings.py
 
       - name: Verify the engine pin is read once
-        # The engine_pin job above is this workflow's only read of the fleet
-        # pin, at the commit it resolved `dev` to, and every setup-dev-env
-        # step receives that revision; a second read could see a moved `dev`.
+        # The engine_pin job above is this workflow's only evaluation of the
+        # fleet pin, at the commit it resolved `dev` to, and the Linux legs'
+        # and downstream job's setup steps receive that revision; a second
+        # read could see a moved `dev`. (The macOS and Windows legs still
+        # install the pin of their setup-dev-env checkout.)
         if: matrix.os == 'linux'
         shell: bash
         run: |
