@@ -9,9 +9,11 @@ sibling pin or literal `github:metacraft-labs/reprobuild/<sha>`). The one
 `repro-build-pin` they may pass is the hand-off of the pin itself: the `rev`
 output of the `engine_pin` job, which resolves metacraft-github-actions' `dev`
 once to its locked commit (`nix flake metadata`) and evaluates the pin at that
-commit, so setup reads no second, possibly moved, copy of it. Any other
-`repro-build-pin` value, or that value in a workflow with no such job, is an
-override and is refused. `self_check()` runs this line-based workflow reader
+commit, and writes that evaluated value as `rev`, so setup reads no second,
+possibly moved, copy of it. The job passing it on must need `engine_pin`, and
+only a matrix job may guard it to its Linux legs; otherwise setup receives an
+empty value and reads its own pin. Any other `repro-build-pin` value, or that
+value where those conditions fail, is an override and is refused. `self_check()` runs this line-based workflow reader
 (the CI Python has no YAML library) over samples of the accepted hand-off and
 of each refused override before it reads the real workflows.
 
@@ -112,11 +114,14 @@ def job_lines(lines, job):
     return lines[start:] if start is not None else []
 
 
-def resolves_pin_once(text):
-    """Whether the workflow has the job that hands off the pin: its `rev`
-    output is a step's output, and that step resolves `dev` with `nix flake
-    metadata` and evaluates `pins.reprobuild.rev` at a revision, not at `dev`."""
+def handoff_problem(text):
+    """None when the workflow has the job that hands off the pin, else why
+    not: its `rev` output is a step's `rev` output, and that step resolves
+    `dev` with `nix flake metadata`, evaluates `pins.reprobuild.rev` at a
+    revision, not at `dev`, and writes the evaluated value as `rev`."""
     lines = job_lines(text.splitlines(), HANDOFF_JOB)
+    if not lines:
+        return f'no {HANDOFF_JOB} job resolves the pin once'
     step_id = None
     outputs_indent = None
     for line in lines:
@@ -135,7 +140,7 @@ def resolves_pin_once(text):
                 if found:
                     step_id = found[1]
     if step_id is None:
-        return False
+        return f'the {HANDOFF_JOB} job has no rev output from a step\'s rev output'
     step = None
     for i, line in enumerate(lines):
         if re.fullmatch(r'\s*(?:-\s+)?id:\s*' + re.escape(step_id) + r'\s*', line):
@@ -156,27 +161,83 @@ def resolves_pin_once(text):
             step = lines[begin:end]
             break
     if step is None:
-        return False
+        return f'no step of the {HANDOFF_JOB} job has id {step_id}'
+    # A YAML or shell comment is no command.
+    step = [l.strip() for l in step if not l.strip().startswith('#')]
     resolves = any(re.search(r'nix flake metadata\b.*metacraft-github-actions/dev\b', l) for l in step)
     evaluations = [l for l in step if 'pins.reprobuild.rev' in l]
     at_revision = bool(evaluations) and all(
         re.search(r'nix eval\b', l) and '/dev#' not in l for l in evaluations)
-    return resolves and at_revision
+    if not (resolves and at_revision):
+        return (f'step {step_id} of the {HANDOFF_JOB} job does not evaluate the pin at the '
+                'commit nix flake metadata resolved dev to')
+    pin = re.match(r'(\w+)=\S*\$\(nix eval\b.*pins\.reprobuild\.rev', evaluations[0])
+    outputs_pin = pin and any(
+        re.match(r"(?:echo|printf)\s+['\"]?rev=", l) and 'GITHUB_OUTPUT' in l
+        and re.search(r'\$\{?' + re.escape(pin[1]) + r'\b', l) for l in step)
+    if not outputs_pin:
+        return f'step {step_id} of the {HANDOFF_JOB} job does not output the pin it evaluated as rev'
+    return None
+
+
+def job_of(text, offset):
+    """(name, lines) of the job holding the character at OFFSET."""
+    lines = text[:offset].splitlines()
+    column = None
+    in_jobs = False
+    name = None
+    for line in lines:
+        if not is_structure(line):
+            continue
+        if indent_of(line) == 0:
+            in_jobs = line.rstrip() == 'jobs:'
+            column = name = None
+            continue
+        if in_jobs and column is None:
+            column = indent_of(line)
+        if in_jobs and indent_of(line) == column:
+            name = line.strip().rstrip(':')
+    return name, job_lines(text.splitlines(), name) if name else []
+
+
+def job_needs_handoff(job):
+    """Whether the job's `needs:` (inline, flow or block list) names the
+    hand-off job."""
+    lines = [l for l in job if is_structure(l)]
+    if len(lines) < 2:
+        return False
+    column = indent_of(lines[1])
+    for i, line in enumerate(lines):
+        match = re.fullmatch(r'\s*needs:\s*(.*?)\s*', line)
+        if match and indent_of(line) == column:
+            if match[1]:
+                return HANDOFF_JOB in re.findall(r'[\w-]+', re.sub(r'\s+#.*$', '', match[1]))
+            items = []
+            for child in lines[i + 1:]:
+                if indent_of(child) <= column:
+                    break
+                items.append(re.sub(r'^\s*-\s*', '', child).strip())
+            return HANDOFF_JOB in items
+    return False
 
 
 def workflow_refusals(name, text):
     """Why the workflow NAME chooses an engine other than the pin, if it does."""
     refusals = []
-    handoff_defined = None
+    problem = handoff_problem(text)
     for setting in OVERRIDES:
         for match in re.finditer(r'^\s+' + setting + r':(.*)$', text, re.M):
-            if setting == 'repro-build-pin' and expression(match[1]) in HANDOFFS:
-                if handoff_defined is None:
-                    handoff_defined = resolves_pin_once(text)
-                if handoff_defined:
-                    continue
-                refusals.append(f'{name} hands {HANDOFF} to repro-build-pin, but no '
-                                f'{HANDOFF_JOB} job resolves the pin once')
+            value = expression(match[1])
+            if setting == 'repro-build-pin' and value in HANDOFFS:
+                job, lines = job_of(text, match.start(1))
+                if problem:
+                    refusals.append(f'{name} hands {HANDOFF} to repro-build-pin, but {problem}')
+                elif not job_needs_handoff(lines):
+                    refusals.append(f'{name}: job {job} hands {HANDOFF} to repro-build-pin '
+                                    f'but does not need {HANDOFF_JOB}, so setup receives nothing')
+                elif value != HANDOFF and not any(re.fullmatch(r'\s+matrix:.*', l) for l in lines):
+                    refusals.append(f'{name}: job {job} guards the hand-off to Linux legs '
+                                    'but has no matrix, so setup receives nothing')
                 continue
             refusals.append(f'{name} overrides the pinned engine with {setting}:{match[1]}')
     bound = sorted(set(re.findall(r'github:metacraft-labs/reprobuild/([0-9a-f]{40})', text)))
@@ -197,14 +258,19 @@ jobs:
           nix flake metadata --json github:metacraft-labs/metacraft-github-actions/dev > m.json
           commit="$(read-locked-rev m.json)"
           rev="$(nix eval --raw "github:metacraft-labs/metacraft-github-actions/$commit#pins.reprobuild.rev")"
+          printf 'rev=%s\\n' "$rev" >> "$GITHUB_OUTPUT"
   build:
     needs: engine_pin
+    strategy:
+      matrix:
+        os: [linux, macos]
     steps:
       - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           repro-build-pin: ${{ matrix.os == 'linux' && needs.engine_pin.outputs.rev || '' }}
   other:
-    needs: engine_pin
+    needs:
+      - engine_pin
     steps:
       - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
@@ -232,6 +298,17 @@ SELF_CHECK_REFUSED = (
         'steps.resolve.outputs.rev', 'steps.elsewhere.outputs.rev')),
     ('the hand-off with no engine_pin job', SELF_CHECK_HANDOFF.replace(
         '  engine_pin:\n', '  pin_reader:\n')),
+    ('the hand-off of the commit, not the pin', SELF_CHECK_HANDOFF.replace(
+        '"$rev" >> "$GITHUB_OUTPUT"', '"$commit" >> "$GITHUB_OUTPUT"')),
+    ('the hand-off with dev resolved only in a comment', SELF_CHECK_HANDOFF.replace(
+        '          nix flake metadata', '          # nix flake metadata')),
+    ('the hand-off in a job that does not need engine_pin', SELF_CHECK_HANDOFF.replace(
+        '    needs: engine_pin\n    strategy:', '    strategy:')),
+    ('the hand-off in a job whose needs list lacks engine_pin', SELF_CHECK_HANDOFF.replace(
+        '      - engine_pin\n', '      - build\n')),
+    ('the Linux-guarded hand-off in a job with no matrix', SELF_CHECK_HANDOFF.replace(
+        HANDOFF_LINE, "          repro-build-pin: ${{ matrix.os == 'linux' && "
+        "needs.engine_pin.outputs.rev || '' }}\n")),
 )
 
 
