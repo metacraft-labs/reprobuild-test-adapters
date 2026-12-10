@@ -4,11 +4,20 @@
 Every CI lane runs the fleet Reprobuild pin, `pins/reprobuild.json` in
 metacraft-labs/metacraft-github-actions: the engine setup-dev-env installs
 when a workflow names none of its own, and the Linux lane's Nix package of the
-same revision. The workflows must not name one (no repro-version,
-repro-build-pin, bootstrap sibling pin or literal
-`github:metacraft-labs/reprobuild/<sha>`). The revision is `--revision` (CI
-passes setup-dev-env's `repro-commit` output), or else the `rev` of `--pin`
-(default: the sibling metacraft-github-actions checkout's pins/reprobuild.json).
+same revision. The workflows must not choose one (no repro-version, bootstrap
+sibling pin or literal `github:metacraft-labs/reprobuild/<sha>`). The one
+`repro-build-pin` they may pass is the hand-off of the pin itself: the `rev`
+output of the `engine_pin` job, which resolves metacraft-github-actions' `dev`
+once to its locked commit (`nix flake metadata`) and evaluates the pin at that
+commit, so setup reads no second, possibly moved, copy of it. Any other
+`repro-build-pin` value, or that value in a workflow with no such job, is an
+override and is refused. `self_check()` runs this line-based workflow reader
+(the CI Python has no YAML library) over samples of the accepted hand-off and
+of each refused override before it reads the real workflows.
+
+The revision is `--revision` (CI passes setup-dev-env's `repro-commit`
+output), or else the `rev` of `--pin` (default: the sibling
+metacraft-github-actions checkout's pins/reprobuild.json).
 The ../reprobuild sibling that repro.lock pins is a source dependency
 (ct_test_interface), not an engine, so its reader is not exercised here; it
 only supplies the Git object database the pinned revision is read from.
@@ -59,6 +68,180 @@ deps = []
 OVERRIDES = ('repro-version', 'repro-build-pin', 'repro-runquota-pin',
              'repro-io-mon-pin', 'repro-stackable-hooks-pin', 'repro-posix-io-mon-pin')
 FULL_SHA = re.compile(r'[0-9a-f]{40}')
+# The hand-off of the pin the workflow read once: the job that resolves it,
+# and the expressions that pass its revision to setup-dev-env (the matrix job
+# hands it to its Linux legs only).
+HANDOFF_JOB = 'engine_pin'
+HANDOFF = f'needs.{HANDOFF_JOB}.outputs.rev'
+HANDOFFS = (HANDOFF, f"matrix.os == 'linux' && {HANDOFF} || ''")
+
+
+def indent_of(line):
+    return len(line) - len(line.lstrip())
+
+
+def is_structure(line):
+    """A line that is neither blank nor a YAML comment."""
+    return bool(line.strip()) and not line.lstrip().startswith('#')
+
+
+def expression(value):
+    """The `${{ }}` expression of an inline YAML value, whitespace collapsed;
+    None for anything else (a literal is never the hand-off)."""
+    value = re.sub(r'\s+#.*$', '', value).strip()
+    match = re.fullmatch(r'\$\{\{(.*)\}\}', value)
+    return ' '.join(match[1].split()) if match else None
+
+
+def job_lines(lines, job):
+    """The lines of the job JOB under the top-level `jobs:` key."""
+    start = None
+    in_jobs = False
+    for i, line in enumerate(lines):
+        if not is_structure(line):
+            continue
+        if indent_of(line) == 0:
+            in_jobs = line.rstrip() == 'jobs:'
+            continue
+        if in_jobs and start is None and re.fullmatch(r'\s+' + re.escape(job) + r':\s*', line):
+            start = i
+            job_indent = indent_of(line)
+            continue
+        if start is not None and indent_of(line) <= job_indent:
+            return lines[start:i]
+    return lines[start:] if start is not None else []
+
+
+def resolves_pin_once(text):
+    """Whether the workflow has the job that hands off the pin: its `rev`
+    output is a step's output, and that step resolves `dev` with `nix flake
+    metadata` and evaluates `pins.reprobuild.rev` at a revision, not at `dev`."""
+    lines = job_lines(text.splitlines(), HANDOFF_JOB)
+    step_id = None
+    outputs_indent = None
+    for line in lines:
+        if not is_structure(line):
+            continue
+        if re.fullmatch(r'\s+outputs:\s*', line):
+            outputs_indent = indent_of(line)
+            continue
+        if outputs_indent is not None:
+            if indent_of(line) <= outputs_indent:
+                outputs_indent = None
+            else:
+                match = re.fullmatch(r'\s+rev:\s*(.*)', line)
+                found = match and re.fullmatch(r'steps\.([\w-]+)\.outputs\.rev',
+                                               expression(match[1]) or '')
+                if found:
+                    step_id = found[1]
+    if step_id is None:
+        return False
+    step = None
+    for i, line in enumerate(lines):
+        if re.fullmatch(r'\s*(?:-\s+)?id:\s*' + re.escape(step_id) + r'\s*', line):
+            # The step is the sequence item holding the `id:` key: from its
+            # `- ` line to the next item in the same column or anything less
+            # indented (a block scalar's lines are all indented deeper).
+            begin = i
+            while begin > 0 and not re.match(r'\s*-\s', lines[begin]):
+                begin -= 1
+            dash = indent_of(lines[begin])
+            end = i + 1
+            while end < len(lines):
+                line = lines[end]
+                if is_structure(line) and (indent_of(line) < dash or (
+                        indent_of(line) == dash and re.match(r'\s*-\s', line))):
+                    break
+                end += 1
+            step = lines[begin:end]
+            break
+    if step is None:
+        return False
+    resolves = any(re.search(r'nix flake metadata\b.*metacraft-github-actions/dev\b', l) for l in step)
+    evaluations = [l for l in step if 'pins.reprobuild.rev' in l]
+    at_revision = bool(evaluations) and all(
+        re.search(r'nix eval\b', l) and '/dev#' not in l for l in evaluations)
+    return resolves and at_revision
+
+
+def workflow_refusals(name, text):
+    """Why the workflow NAME chooses an engine other than the pin, if it does."""
+    refusals = []
+    handoff_defined = None
+    for setting in OVERRIDES:
+        for match in re.finditer(r'^\s+' + setting + r':(.*)$', text, re.M):
+            if setting == 'repro-build-pin' and expression(match[1]) in HANDOFFS:
+                if handoff_defined is None:
+                    handoff_defined = resolves_pin_once(text)
+                if handoff_defined:
+                    continue
+                refusals.append(f'{name} hands {HANDOFF} to repro-build-pin, but no '
+                                f'{HANDOFF_JOB} job resolves the pin once')
+                continue
+            refusals.append(f'{name} overrides the pinned engine with {setting}:{match[1]}')
+    bound = sorted(set(re.findall(r'github:metacraft-labs/reprobuild/([0-9a-f]{40})', text)))
+    if bound:
+        refusals.append(f'{name} names a literal Reprobuild revision: {bound}')
+    return list(dict.fromkeys(refusals))
+
+
+SELF_CHECK_HANDOFF = """\
+jobs:
+  engine_pin:
+    outputs:
+      rev: ${{ steps.resolve.outputs.rev }}
+    steps:
+      - name: resolve
+        id: resolve
+        run: |
+          nix flake metadata --json github:metacraft-labs/metacraft-github-actions/dev > m.json
+          commit="$(read-locked-rev m.json)"
+          rev="$(nix eval --raw "github:metacraft-labs/metacraft-github-actions/$commit#pins.reprobuild.rev")"
+  build:
+    needs: engine_pin
+    steps:
+      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          repro-build-pin: ${{ matrix.os == 'linux' && needs.engine_pin.outputs.rev || '' }}
+  other:
+    needs: engine_pin
+    steps:
+      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          repro-build-pin: ${{needs.engine_pin.outputs.rev}}  # the hand-off
+"""
+HANDOFF_LINE = "          repro-build-pin: ${{needs.engine_pin.outputs.rev}}  # the hand-off\n"
+# Each sample must be refused: (what it does, the sample).
+SELF_CHECK_REFUSED = (
+    ('a literal revision', SELF_CHECK_HANDOFF.replace(
+        HANDOFF_LINE, '          repro-build-pin: ' + 'a' * 40 + '\n')),
+    ('another expression', SELF_CHECK_HANDOFF.replace(
+        HANDOFF_LINE, '          repro-build-pin: ${{ vars.REPRO_PIN }}\n')),
+    ('another job output', SELF_CHECK_HANDOFF.replace(
+        HANDOFF_LINE, '          repro-build-pin: ${{ needs.other_pin.outputs.rev }}\n')),
+    ('a release override', SELF_CHECK_HANDOFF.replace(
+        HANDOFF_LINE, HANDOFF_LINE + '          repro-version: v0.2.6\n')),
+    ('a literal engine flake', SELF_CHECK_HANDOFF.replace(
+        HANDOFF_LINE, HANDOFF_LINE + '          repro-package: github:metacraft-labs/reprobuild/'
+        + 'b' * 40 + '\n')),
+    ('the hand-off with the pin read at dev', SELF_CHECK_HANDOFF.replace(
+        '/$commit#pins.', '/dev#pins.')),
+    ('the hand-off with dev never resolved', SELF_CHECK_HANDOFF.replace(
+        'nix flake metadata --json', 'nix flake prefetch --json')),
+    ('the hand-off from an output no resolving step writes', SELF_CHECK_HANDOFF.replace(
+        'steps.resolve.outputs.rev', 'steps.elsewhere.outputs.rev')),
+    ('the hand-off with no engine_pin job', SELF_CHECK_HANDOFF.replace(
+        '  engine_pin:\n', '  pin_reader:\n')),
+)
+
+
+def self_check():
+    """Fails unless the reader accepts exactly the hand-off of the pin."""
+    accepted = workflow_refusals('hand-off sample', SELF_CHECK_HANDOFF)
+    assert not accepted, f'self-check: the hand-off sample was refused: {accepted}'
+    for what, sample in SELF_CHECK_REFUSED:
+        assert sample != SELF_CHECK_HANDOFF, f'self-check: the {what} sample is unchanged'
+        assert workflow_refusals(what, sample), f'self-check: {what} was not refused'
 
 
 def run(*args, **kwargs):
@@ -90,15 +273,12 @@ def main():
                         help='default: every workflow under .github/workflows')
     parser.add_argument('--nim', default='nim')
     args = parser.parse_args()
+    self_check()
     paths = args.workflow or sorted((ROOT / '.github/workflows').glob('*.yml'))
     for path in paths:
-        text = path.read_text()
-        for setting in OVERRIDES:
-            if re.search(r'^\s+' + setting + r':', text, re.M):
-                raise AssertionError(f'{path.name} overrides the pinned engine with {setting}')
-        bound = sorted(set(re.findall(r'github:metacraft-labs/reprobuild/([0-9a-f]{40})', text)))
-        if bound:
-            raise AssertionError(f'{path.name} names a literal Reprobuild revision: {bound}')
+        refusals = workflow_refusals(path.name, path.read_text())
+        if refusals:
+            raise AssertionError('; '.join(refusals))
     if args.revision:
         revision = args.revision
     elif args.pin.is_file():
