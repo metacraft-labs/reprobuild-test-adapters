@@ -18,9 +18,12 @@ mocked. It passes when:
      the `locked` `rev` of the metadata below, after reading it;
   3. that step resolves the ref with `nix flake metadata` (`locked.rev`), and
      logs the pin together with that commit;
-  4. every setup-dev-env step receives `repro-build-pin` from that step: its
-     output in the same job, or its job's output (`needs.<job>.outputs.<o>`)
-     elsewhere.
+  4. every setup-dev-env (and setup-reprobuild) step receives
+     `repro-build-pin` from that step: an output the step writes from the
+     evaluated pin, in the same job, or its job's output
+     (`needs.<job>.outputs.<o>`) in a job that needs it; a matrix job may
+     guard it to its Linux legs (`matrix.os == 'linux' && ... || ''`), whose
+     other legs then install setup's own pin.
 Control: the workflow parses and names setup-dev-env at least once, so a
 failure is about the pin, not a missing file.
 
@@ -123,38 +126,67 @@ def jobs_and_steps(text):
     return result
 
 
-def job_outputs(text, job):
-    """{output name: expression} of the `outputs:` mapping of JOB."""
-    outputs = {}
+def job_lines(text, job):
+    """The lines of JOB, a key one level under the top-level `jobs:`."""
+    lines = text.splitlines()
     in_jobs = False
-    job_indent = outputs_indent = None
-    for line in text.splitlines():
+    start = job_indent = None
+    for i, line in enumerate(lines):
         if not is_structure(line):
             continue
         indent = indent_of(line)
+        if start is not None and indent <= job_indent:
+            return lines[start:i]
         if indent == 0:
             in_jobs = line.rstrip() == "jobs:"
-            job_indent = None
             continue
-        if not in_jobs:
-            continue
-        if job_indent is None:
-            if re.fullmatch(r"\s+" + re.escape(job) + r":\s*", line):
-                job_indent = indent
-            continue
-        if indent <= job_indent:
-            break
-        if re.fullmatch(r"\s+outputs:\s*", line):
-            outputs_indent = indent
-            continue
-        if outputs_indent is not None:
-            if indent <= outputs_indent:
-                outputs_indent = None
-                continue
-            match = re.fullmatch(r"\s+([\w-]+):\s*(.*)", line)
-            if match:
-                outputs[match[1]] = match[2]
+        if in_jobs and start is None and re.fullmatch(r"\s+" + re.escape(job) + r":\s*", line):
+            start, job_indent = i, indent
+    return lines[start:] if start is not None else []
+
+
+def job_key(text, job, key):
+    """(inline value, child lines) of KEY directly under JOB; (None, [])
+    when JOB has no such key."""
+    lines = job_lines(text, job)
+    keys = [line for line in lines[1:] if is_structure(line)]
+    if not keys:
+        return None, []
+    column = indent_of(keys[0])
+    for i, line in enumerate(lines):
+        match = re.fullmatch(r"\s*" + re.escape(key) + r":\s*(.*?)\s*", line)
+        if match and indent_of(line) == column:
+            children = []
+            for child in lines[i + 1:]:
+                if is_structure(child) and indent_of(child) <= column:
+                    break
+                if is_structure(child):
+                    children.append(child)
+            return re.sub(r"\s+#.*$", "", match[1]), children
+    return None, []
+
+
+def job_outputs(text, job):
+    """{output name: expression} of the `outputs:` mapping of JOB."""
+    outputs = {}
+    for line in job_key(text, job, "outputs")[1]:
+        match = re.fullmatch(r"\s+([\w-]+):\s*(.*?)\s*", line)
+        if match:
+            outputs[match[1]] = re.sub(r"\s+#.*$", "", match[2])
     return outputs
+
+
+def job_needs(text, job):
+    """The jobs JOB needs: `needs: a`, `needs: [a, b]` or a block list."""
+    inline, children = job_key(text, job, "needs")
+    if inline:
+        return set(re.findall(r"[\w-]+", inline))
+    return {re.sub(r"^\s*-\s*", "", child).strip() for child in children
+            if re.match(r"\s*-\s", child)}
+
+
+def job_has_matrix(text, job):
+    return any(re.fullmatch(r"\s+matrix:.*", line) for line in job_key(text, job, "strategy")[1])
 
 
 def step_key(step, key):
@@ -166,10 +198,14 @@ def step_key(step, key):
     return None
 
 
+# The actions that install Reprobuild and so take `repro-build-pin`.
+PIN_CONSUMERS = re.compile(r"metacraft-github-actions/(setup-dev-env|setup-reprobuild)@")
+
+
 def handoff_findings(text):
     """Checks 2-4 beyond what the text alone shows: the one evaluation is made
-    at the commit the metadata resolved `dev` to, is logged with it, and is
-    the value every setup-dev-env step receives."""
+    at the commit the metadata resolved `dev` to, is logged with it, is what
+    the step outputs, and is the value every setup step receives."""
     failures = []
     steps = jobs_and_steps(text)
     readers = [(job, step) for job, step in steps
@@ -177,44 +213,69 @@ def handoff_findings(text):
     if len(readers) != 1:
         return ["the evaluation of pins.reprobuild.rev is not inside a job's step"]
     job, step = readers[0]
-    script = [line.strip() for line in step]
+    # A YAML or shell comment is no command.
+    script = [line.strip() for line in step if not line.strip().startswith("#")]
     metadata_at = next((i for i, line in enumerate(script)
                         if re.search(r"nix flake metadata\b.*metacraft-github-actions/dev\b", line)), None)
-    eval_at = next(i for i, line in enumerate(script) if "pins.reprobuild.rev" in line)
+    eval_at = next((i for i, line in enumerate(script) if "pins.reprobuild.rev" in line), None)
+    if eval_at is None:
+        return ["pins.reprobuild.rev appears only in a comment"]
     ref = re.search(r"metacraft-github-actions/\$\{?(\w+)\}?#pins\.reprobuild\.rev", script[eval_at])
-    resolved = ref and metadata_at is not None and any(
+    resolved = ref and metadata_at is not None and metadata_at < eval_at and any(
         re.match(re.escape(ref[1]) + r"=.*\blocked\b.*\brev\b", line)
         for line in script[metadata_at + 1:eval_at])
     if not resolved:
         failures.append("pins.reprobuild.rev is not evaluated at the commit nix flake metadata resolved dev to")
     pin = re.match(r"(\w+)=\S*\$\(nix eval\b", script[eval_at])
+
+    def names(variable, line):
+        return re.search(r"\$\{?" + re.escape(variable) + r"\b", line)
+
     logged = ref and pin and any(
         re.match(r"(echo|printf)\b", line) and "GITHUB_OUTPUT" not in line
-        and re.search(r"\$\{?" + re.escape(pin[1]) + r"\b", line)
-        and re.search(r"\$\{?" + re.escape(ref[1]) + r"\b", line)
+        and names(pin[1], line) and names(ref[1], line)
         for line in script[eval_at + 1:])
     if not logged:
         failures.append("the pin is not logged with the commit it was read at")
+    # The step outputs that carry the evaluated pin: `<key>=` written to
+    # GITHUB_OUTPUT from the pin's variable.
+    pin_keys = set()
+    for line in script[eval_at + 1:] if pin else []:
+        written = re.match(r"(?:echo|printf)\s+['\"]?([\w-]+)=", line)
+        if written and "GITHUB_OUTPUT" in line and names(pin[1], line):
+            pin_keys.add(written[1])
+    if not pin_keys:
+        failures.append("the step that read the pin does not output it")
 
-    # What a setup step may reference: in the reading job, any output of the
-    # reading step; in another job, an output of the reading job that is an
-    # output of that step.
+    # What a setup step may receive: in the reading job, an output of the
+    # reading step that carries the pin; in another job that needs the
+    # reading job, an output of that job which is such a step output. A job
+    # with a matrix may hand it to its Linux legs only.
     step_id = step_key(step, "id")
-    own = [re.escape(f"steps.{step_id}.outputs.") + r"[\w-]+"] if step_id else []
-    elsewhere = [re.escape(f"needs.{job}.outputs.{name}") + r"(?![\w-])"
+    own = {f"steps.{step_id}.outputs.{key}" for key in pin_keys} if step_id else set()
+    elsewhere = {f"needs.{job}.outputs.{name}"
                  for name, value in job_outputs(text, job).items()
-                 if step_id and re.fullmatch(r"\$\{\{\s*steps\." + re.escape(step_id)
-                                             + r"\.outputs\.[\w-]+\s*\}\}", value)]
+                 if step_id and any(re.fullmatch(r"\$\{\{\s*" + re.escape(o) + r"\s*\}\}", value)
+                                    for o in own)}
     for setup_job, setup in steps:
         uses = step_key(setup, "uses") or ""
-        if "metacraft-github-actions/setup-dev-env@" not in uses:
+        action = PIN_CONSUMERS.search(uses)
+        if not action:
             continue
-        value = next((re.sub(r"\s+#.*$", "", line.split("repro-build-pin:", 1)[1])
-                      for line in setup if line.strip().startswith("repro-build-pin:")), "")
-        accepted = elsewhere + (own if setup_job == job else [])
-        if not any(re.search(pattern, value) for pattern in accepted):
-            failures.append(f"the setup-dev-env step of job {setup_job} receives repro-build-pin "
-                            "from somewhere other than the step that read the pin")
+        values = [re.sub(r"\s+#.*$", "", line.split("repro-build-pin:", 1)[1]).strip()
+                  for line in setup if line.strip().startswith("repro-build-pin:")]
+        expression = re.fullmatch(r"\$\{\{(.*)\}\}", values[0]) if len(values) == 1 else None
+        expression = " ".join(expression[1].split()) if expression else ""
+        refs = own if setup_job == job else elsewhere
+        accepted = set(refs)
+        if job_has_matrix(text, setup_job):
+            accepted |= {f"matrix.os == 'linux' && {r} || ''" for r in refs}
+        where = f"the {action[1]} step of job {setup_job}"
+        if expression not in accepted:
+            failures.append(f"{where} receives repro-build-pin from somewhere other "
+                            "than the step that read the pin")
+        elif setup_job != job and job not in job_needs(text, setup_job):
+            failures.append(f"{where} receives the pin from job {job}, which its job does not need")
     return failures
 
 
@@ -259,11 +320,20 @@ jobs:
           repro-build-pin: ${{ steps.resolve.outputs.rev }}
   reprobuild:
     needs: engine_pin
+    strategy:
+      matrix:
+        os: [linux, macos]
     steps:
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           repro-build-pin: ${{ matrix.os == 'linux' && needs.engine_pin.outputs.rev || '' }}
+  downstream:
+    needs: [engine_pin]
+    steps:
+      - uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          repro-build-pin: ${{ needs.engine_pin.outputs.rev }}  # the hand-off
 """
 # Each way to break the hand-off, and the finding it must produce.
 SELF_CHECK_BROKEN = (
@@ -285,6 +355,38 @@ SELF_CHECK_BROKEN = (
      "than the step that read the pin"),
     ("          repro-build-pin: ${{ matrix", "          repro-package: ${{ matrix",
      "a setup-dev-env step does not receive repro-build-pin"),
+    # The step outputs the commit, not the pin it evaluated.
+    ('"$rev" >> "$GITHUB_OUTPUT"', '"$source_commit" >> "$GITHUB_OUTPUT"',
+     "the step that read the pin does not output it"),
+    # A job hands on an output it does not need, so it receives an empty value.
+    ("  downstream:\n    needs: [engine_pin]\n", "  downstream:\n",
+     "the setup-dev-env step of job downstream receives the pin from job engine_pin, "
+     "which its job does not need"),
+    ("    needs: engine_pin\n    strategy:", "    needs: other\n    strategy:",
+     "the setup-dev-env step of job reprobuild receives the pin from job engine_pin, "
+     "which its job does not need"),
+    # A Linux guard in a job with no matrix is always false.
+    ("repro-build-pin: ${{ needs.engine_pin.outputs.rev }}  # the hand-off",
+     "repro-build-pin: ${{ matrix.os == 'linux' && needs.engine_pin.outputs.rev || '' }}",
+     "the setup-dev-env step of job downstream receives repro-build-pin from somewhere other "
+     "than the step that read the pin"),
+    # Another guard, or another output of the right job.
+    ("matrix.os == 'linux' && needs", "matrix.os == 'macos' && needs",
+     "the setup-dev-env step of job reprobuild receives repro-build-pin from somewhere other "
+     "than the step that read the pin"),
+    ("repro-build-pin: ${{ needs.engine_pin.outputs.rev }}  # the hand-off",
+     "repro-build-pin: ${{ needs.engine_pin.outputs.source-commit }}",
+     "the setup-dev-env step of job downstream receives repro-build-pin from somewhere other "
+     "than the step that read the pin"),
+    # `dev` resolved only in a comment.
+    ("          nix flake metadata --json", "          # nix flake metadata --json",
+     "pins.reprobuild.rev is not evaluated at the commit nix flake metadata resolved dev to"),
+    # setup-reprobuild installs the engine too.
+    ("  downstream:\n    needs: [engine_pin]\n    steps:\n",
+     "  downstream:\n    needs: [engine_pin]\n    steps:\n"
+     "      - uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev\n",
+     "the setup-reprobuild step of job downstream receives repro-build-pin from somewhere other "
+     "than the step that read the pin"),
 )
 
 
