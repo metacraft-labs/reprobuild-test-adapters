@@ -33,6 +33,30 @@ else:
   proc sameLadder(a, b: TestExecutionLadder): bool =
     encodeLadder(a) == encodeLadder(b)
 
+# THE TAP ADAPTER'S SUBJECT IS A REAL PROCESS: this binary, re-invoked.
+# With the variable below set it does not run its suites; it is a minimal
+# TAP producer that reports the argument it was given as a case name and
+# exits with a code that says whether it got one. Re-invoking the test
+# binary keeps the fixture portable (no shell script, no second build edge).
+const TapFixtureEnv = "REPRO_TEST_ADAPTERS_TAP_FIXTURE"
+const
+  FixtureExitNoFilter = 3
+  FixtureExitFilter = 5
+if existsEnv(TapFixtureEnv):
+  echo "TAP version 13"
+  echo "1..2"
+  echo "ok 1 - alpha"
+  # ``paramCount() == 1`` is the point: the filter arrives as ONE argument.
+  echo "ok 2 - filter:" & (if paramCount() == 1: paramStr(1) else: "none")
+  quit(if paramCount() == 0: FixtureExitNoFilter else: FixtureExitFilter)
+
+template withTapFixture(body: untyped) =
+  putEnv(TapFixtureEnv, "1")
+  try:
+    body
+  finally:
+    delEnv(TapFixtureEnv)
+
 const ObservationsSource =
   currentSourcePath().parentDir.parentDir /
     "src" / "repro_test_adapters" / "generic_test_observations.nim"
@@ -288,3 +312,149 @@ ok 1 - alpha
 """)
     check run.outcomes.len == 1
     check run.outcomes[0].testId == "alpha"
+
+  test "a directive's case is named without the directive":
+    let run = parseTap("""
+ok 1 - gamma # SKIP no fixture
+not ok 2 - delta # TODO later
+""")
+    check run.outcomes.len == 2
+    check run.outcomes[0].testId == "gamma"
+    check run.outcomes[1].testId == "delta"
+
+  test "directives are recognised in any letter case":
+    # TAP 13: the directive keywords are case-insensitive.
+    let run = parseTap("""
+ok 1 - alpha # skip no fixture
+not ok 2 - beta # todo later
+ok 3 - gamma # Skip
+""")
+    check run.outcomes.len == 3
+    check run.outcomes[0].status == tsSkip
+    check run.outcomes[0].skipReason == "no fixture"
+    check run.outcomes[1].status == tsXfail
+    check run.outcomes[2].status == tsSkip
+
+  test "a directive with no reason, and a reason with extra spacing":
+    let run = parseTap("""
+ok 1 - alpha # SKIP
+ok 2 - beta # SKIP   spaced reason
+""")
+    check run.outcomes.len == 2
+    check run.outcomes[0].status == tsSkip
+    check run.outcomes[0].skipReason == ""
+    check run.outcomes[1].status == tsSkip
+    check run.outcomes[1].skipReason == "spaced reason"
+
+  test "a stream without a plan reports no plan and fills no gaps":
+    let text = "ok 1 - alpha\nnot ok 2 - beta\n"
+    let run = parseTap(text)
+    check run.planned == -1
+    check run.outcomes.len == 2
+    check run.outputBytes == text.len
+
+  test "a skip-all plan with a reason is still a plan":
+    # TAP 13: ``1..0 # reason`` declares that every case was skipped.
+    let run = parseTap("1..0 # SKIP no network\n")
+    check run.planned == 0
+    check run.outcomes.len == 0
+
+  test "a fractional duration_ms is kept, truncated to milliseconds":
+    # node:test and other producers emit ``duration_ms`` as a decimal.
+    let run = parseTap("""
+ok 1 - alpha
+  ---
+  duration_ms: 12.7
+  ...
+""")
+    check run.outcomes.len == 1
+    check run.outcomes[0].durationKnown
+    check run.outcomes[0].durationMs == 12
+
+  test "multi-digit test numbers are not part of the name":
+    let run = parseTap("ok 10 - alpha\nok 205 - beta\n")
+    check run.outcomes.len == 2
+    check run.outcomes[0].testId == "alpha"
+    check run.outcomes[1].testId == "beta"
+
+  test "an unreached case says why the producer stopped":
+    # A bail-out and a silent exit are different facts about the run, and
+    # the recorded reason must not swap them.
+    let bailed = parseTap("1..2\nok 1 - a\nBail out! no database\n")
+    let exited = parseTap("1..2\nok 1 - a\n")
+    check bailed.outcomes.len == 2
+    check exited.outcomes.len == 2
+    let bailedReason = bailed.outcomes[1].errorMessage
+    let exitedReason = exited.outcomes[1].errorMessage
+    check "bail" in bailedReason.toLowerAscii()
+    check "bail" notin exitedReason.toLowerAscii()
+    check exitedReason.len > 0
+
+  test "an unreached case keeps the identity it has when it is reported":
+    # Case 2 of a producer that died before reporting it, and case 2 of a
+    # run where it reported without a description, are the same case: its
+    # history must join across the two runs, so both get one test_id.
+    let died = parseTap("1..2\nok 1\n")
+    let reported = parseTap("1..2\nok 1\nok 2\n")
+    check died.outcomes.len == 2
+    check reported.outcomes.len == 2
+    check died.outcomes[0].testId == reported.outcomes[0].testId
+    check died.outcomes[1].testId == reported.outcomes[1].testId
+    check died.outcomes[0].testId != died.outcomes[1].testId
+
+suite "M20 the TAP adapter runs a real producer":
+
+  test "runTapBinary executes the producer and parses what it said":
+    withTapFixture:
+      let run = runTapBinary(TestBinary(path: getAppFilename()), "")
+      check run.exitCode == FixtureExitNoFilter
+      check run.planned == 2
+      check run.outputBytes > 0
+      check run.outcomes.len == 2
+      check run.outcomes[0].testId == "alpha"
+      check run.outcomes[1].testId == "filter:none"
+      for outcome in run.outcomes:
+        check outcome.status == tsPass
+        check outcome.recordable()
+
+  test "a filter reaches the producer as one argument":
+    withTapFixture:
+      let run = runTapBinary(TestBinary(path: getAppFilename()), "only beta")
+      check run.exitCode == FixtureExitFilter
+      check run.outcomes.len == 2
+      check run.outcomes[1].testId == "filter:only beta"
+
+  test "a producer path containing a space runs":
+    let dir = getTempDir() / ("repro tap fixture " & $getCurrentProcessId())
+    createDir(dir)
+    try:
+      let copy = dir / extractFilename(getAppFilename())
+      copyFileWithPermissions(getAppFilename(), copy)
+      withTapFixture:
+        let run = runTapBinary(TestBinary(path: copy), "")
+        check run.exitCode == FixtureExitNoFilter
+        check run.outcomes.len == 2
+        check run.outcomes[0].testId == "alpha"
+    finally:
+      removeDir(dir)
+
+  test "an empty path is a failed run with no plan and no outcomes":
+    let run = runTapBinary(TestBinary(path: ""), "")
+    check run.exitCode == -1
+    check run.planned == -1
+    check run.outcomes.len == 0
+
+  test "the vtable runs, lists and enumerates through the producer":
+    let runner = tapTestRunner()
+    let binary = TestBinary(path: getAppFilename())
+    withTapFixture:
+      check runner.run(binary, "") == FixtureExitNoFilter
+      check runner.run(binary, "beta") == FixtureExitFilter
+      # Listing runs the producer UNFILTERED: it reports every case.
+      let listed = runner.list(binary)
+      check listed.len == 2
+      check listed[0].qualifiedName == "alpha"
+      check listed[1].qualifiedName == "filter:none"
+      for entry in listed:
+        check entry.displayName == entry.qualifiedName
+      check runner.enumerate(binary) == @["alpha", "filter:none"]
