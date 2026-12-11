@@ -14,7 +14,7 @@
 ## libraries such as ``reprobuild-ct-test-runner``) precisely so the
 ## adapter and its consumer share one definition of these types without
 ## a dependency cycle through the reprobuild engine. The contract is
-## ``import std/[os, strutils]`` only — it carries no engine dependency.
+## the Nim standard library only — it carries no engine dependency.
 ##
 ## Recipes consume ``TestRunner`` through the active build context:
 ## ``currentBuildContext().testRunner.run(...)`` — they never construct
@@ -22,7 +22,9 @@
 ## (``defaultTestRunner``) that runs the binary as-is; framework-aware
 ## adapters replace it via the variant-conditioned ``uses:`` mechanism.
 
-import std/[os, strutils]
+import std/[os, osproc]
+when defined(posix):
+  from std/posix import EINTR
 
 type
   TestBinary* = object
@@ -119,16 +121,46 @@ proc directRun(binary: TestBinary; filter: string): ExitCode =
   ## Exec the binary as-is. The stdlib default treats ``filter`` as a
   ## single positional argument when non-empty; adapters that own a
   ## structured CLI grammar override this proc entirely.
-  if binary.path.len == 0:
+  ##
+  ## The binary is started from an argument vector, not through a shell:
+  ## the filter reaches it as exactly one argument (byte for byte on
+  ## POSIX), and spaces, quotes, ``;``, ``|``, ``$(...)`` and the like in
+  ## the filter or the path are passed as written and run nothing. A
+  ## process argument cannot hold a NUL byte, so a filter containing one
+  ## yields -1 and the binary is not started. A filter that begins with
+  ## ``-`` reaches the binary as an option. On Windows, pass only
+  ## trusted filters to a ``.bat`` or ``.cmd`` file. On POSIX a name
+  ## without a ``/`` is looked up on ``PATH``. The binary shares this
+  ## process's standard streams. The wait for it to exit resumes when a
+  ## signal handler interrupts it. Returns its exit code (on POSIX, 128
+  ## plus the signal number when a signal ended it), or -1 when it cannot
+  ## be started or waited for.
+  if binary.path.len == 0 or '\0' in filter:
     return -1
-  let argv =
-    if filter.len > 0: @[binary.path, filter]
-    else: @[binary.path]
-  let cmdline = argv.join(" ")
+  var args: seq[string] = @[]
+  if filter.len > 0:
+    args.add filter
   try:
-    execShellCmd(cmdline)
-  except OSError:
-    -1
+    let process = startProcess(binary.path, args = args,
+                               options = {poParentStreams, poUsePath})
+    try:
+      when defined(posix):
+        # ``waitForExit`` waits with a single ``waitpid``, which fails with
+        # EINTR when a handler installed without SA_RESTART runs; the child
+        # has not been reaped then, so wait again.
+        while true:
+          try:
+            result = waitForExit(process)
+            break
+          except OSError as e:
+            if e.errorCode != EINTR:
+              raise
+      else:
+        result = waitForExit(process)
+    finally:
+      close(process)
+  except CatchableError:
+    result = -1
 
 proc directList(binary: TestBinary): seq[TestCase] =
   ## The fallback runner can't introspect the binary's case list; it
