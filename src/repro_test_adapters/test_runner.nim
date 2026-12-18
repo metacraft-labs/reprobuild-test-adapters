@@ -22,7 +22,10 @@
 ## (``defaultTestRunner``) that runs the binary as-is; framework-aware
 ## adapters replace it via the variant-conditioned ``uses:`` mechanism.
 
-import std/[os, osproc]
+import std/[os, osproc, tables]
+
+import ./test_run_plan
+export test_run_plan
 when defined(posix):
   from std/posix import EINTR
 
@@ -70,6 +73,15 @@ type
       ## Return the qualified names only — the cheaper form recipes
       ## consume when they only need to address cases, not display
       ## them.
+    runBatch*: RunBatchProc
+      ## The plan of the one action that runs ``selection`` over
+      ## ``programs`` (``test_run_plan``). Nothing runs while the recipe is
+      ## evaluated. ``nil`` for a runner without one, such as the
+      ## direct-binary fallback: the stdlib's ``runTests`` then uses its own
+      ## per-test runner.
+    supportsPartition*: proc(): set[PartitionMode] {.gcsafe.}
+      ## The partition modes the runner applies inside one run action; ``nil``
+      ## means none.
 
 proc newTestRunner*(
     name: string;
@@ -187,3 +199,29 @@ proc defaultTestRunner*(): TestRunner =
     run = directRun,
     list = directList,
     enumerate = directEnumerate)
+
+# ---------------------------------------------------------------------
+# The registry. An adapter registers itself by name when its module is
+# compiled in; the stdlib picks one by the ``testRunner`` variant
+# (Reprobuild-Standard-Library.md §"``TestRunner``", "Which runner a project
+# gets"). A factory, not a value, so each build context gets its own.
+# ---------------------------------------------------------------------
+
+var testRunnerRegistry: Table[string, proc(): TestRunner]
+
+proc registerTestRunner*(name: string; factory: proc(): TestRunner) =
+  doAssert name.len > 0, "registerTestRunner: empty name"
+  doAssert factory != nil, "registerTestRunner: nil factory for '" & name & "'"
+  testRunnerRegistry[name] = factory
+
+proc registeredTestRunners*(): seq[string] =
+  for name in testRunnerRegistry.keys: result.add name
+
+proc registeredTestRunner*(name: string): TestRunner =
+  ## The registered runner ``name``, or ``nil`` when none is registered. The
+  ## name ``"direct"`` is always the direct-binary fallback.
+  if name == "direct":
+    return defaultTestRunner()
+  if name in testRunnerRegistry:
+    result = testRunnerRegistry[name]()
+    validate(result)

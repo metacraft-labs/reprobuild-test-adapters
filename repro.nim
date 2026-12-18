@@ -84,6 +84,9 @@ const adapterTestSpecs: seq[AdapterTestSpec] = @[
     binary: "build/test-bin/test_runner_test"),
   AdapterTestSpec(source: "tests/generic_test_observations_test.nim",
     binary: "build/test-bin/generic_test_observations_test"),
+  # The batch half of the contract: run plans, selections, the registry.
+  AdapterTestSpec(source: "tests/test_run_plan_test.nim",
+    binary: "build/test-bin/test_run_plan_test"),
 ]
 
 package repro_test_adapters:
