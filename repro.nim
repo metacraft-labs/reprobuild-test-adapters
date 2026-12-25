@@ -1,6 +1,6 @@
 ## Reprobuild project file for reprobuild-test-adapters.
 ##
-## **Typed-Cross-Project-Deps rollout, Wave-0 leaf.** This is a pure-Nim,
+## **A leaf library with no dependencies.** This is a pure-Nim,
 ## dependency-free leaf library — the ``repro_test_adapters`` package that
 ## declares the ``TestRunner`` cross-cutting contract (the vtable-style
 ## record an adapter library instantiates and a reprobuild project
@@ -16,10 +16,11 @@
 ## RunQuota's ``runquota_ladder`` (its ladders are data), so ``"runquota"``
 ## is declared and locked the same way.
 ##
-## A Mode 1 / Mode 3 hybrid (per
-## ``reprobuild-specs/Three-Mode-Convention-System.md``) modelled on the
-## canonical ``runquota/repro.nim`` / ``codetracer-trace-format-nim/repro.nim``
-## / ``nim-stackable-hooks/repro.nim`` recipes:
+## A Mode 1 / Mode 3 hybrid (reprobuild's layout-as-manifest and curated
+## ``repro.nim`` convention modes) modelled on the canonical
+## ``runquota/repro.nim`` /
+## ``codetracer-trace-format-nim/repro.nim`` /
+## ``nim-stackable-hooks/repro.nim`` recipes:
 ##
 ## * Declares the upstream tool floor via ``uses:`` so consumers that
 ##   depend on this repo (via ``uses: "repro_test_adapters"``) pick up the
@@ -31,19 +32,19 @@
 ##   (it re-exports ``repro_test_adapters/test_runner``); consumers
 ##   ``import repro_test_adapters``.
 ## * Emits, per test file under ``tests/``, a BUILD edge
-##   (``buildNimUnittest.build``) that compiles ``build/test-bin/<stem>``
-##   and an EXECUTE edge (``edge.testBinary.run``) that runs it — the
-##   two-edge test template from ``reprobuild-specs/Package-Model.md``
-##   §"The test template", exactly as reprobuild's own ``repro.nim`` does
-##   it. The BUILD halves collect into ``test-builds`` and the EXECUTE
-##   halves into ``test`` so ``repro build test`` / ``repro test``
-##   materialise the runnable closure (the execute edge transitively
-##   depends on its build edge).
+##   (``buildNimUnittest.build``) that compiles ``build/test-bin/<stem>`` and
+##   an EXECUTE edge (``edge.testBinary.run``) that runs it — the two-edge
+##   test template (one edge compiles a test, the next runs it), exactly as
+##   reprobuild's own ``repro.nim`` does it. The BUILD halves collect into
+##   ``test-builds`` and the EXECUTE halves into ``test`` so
+##   ``repro build test`` / ``repro test`` materialise the runnable closure
+##   (the execute edge transitively depends on its build edge).
 ##
 ## **Module search path and complete corpus.** The owning config.nims
 ## resolves ct_test_interface's shared source-leaf contract from the adjacent
 ## reprobuild checkout. Both shipped portable modules are registered below:
-## the original TestRunner contract and M20 generic declaration/TAP corpus.
+## the original TestRunner contract, and the generic test declaration with
+## its TAP corpus.
 ## Source, config.nims and the real adjacent source-leaf tree are declared
 ## compile inputs; neither constants nor runner results are copied or mocked.
 ## Every existing assertion executes on every supported platform.
@@ -121,12 +122,11 @@ package repro_test_adapters:
   library repro_test_adapters
 
   build:
-    # Two-edge test template (Package-Model.md §"The test template"): one
-    # compile BUILD edge + one EXECUTE edge per test file. The BUILD half
-    # collects into ``test-builds`` (compile verification); the EXECUTE half
-    # into ``test`` so ``repro test`` / ``repro build test`` materialise the
-    # runnable closure (the execute edge transitively depends on its build
-    # edge).
+    # Two-edge test template: one compile BUILD edge + one EXECUTE edge
+    # per test file. The BUILD half collects into ``test-builds`` (compile
+    # verification); the EXECUTE half into ``test`` so ``repro test`` /
+    # ``repro build test`` materialise the runnable closure (the execute
+    # edge transitively depends on its build edge).
     #
     # Own source/config and the actual shared source-leaf contract are
     # inputs of both compile actions; imports retain the owning constants.

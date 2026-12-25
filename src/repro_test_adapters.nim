@@ -9,13 +9,13 @@
 ## adapter and its consumer agree on one definition without a cycle
 ## through the reprobuild engine.
 ##
-## RunQuota-Observation-Store M20 adds a second surface to this package:
-## ``generic_test_observations`` (the framework-neutral
-## ``ext_test_execution`` declaration and row, imported from reprobuild's
-## ``ct_test_interface`` leaf contract rather than copied) and
-## ``tap_runner`` (a TAP 13 adapter — the non-CodeTracer runner OS-8
-## requires). Neither links a store, a socket or a daemon; both produce
-## plain values a host writes.
+## A second surface of this package serves RunQuota's generic test layer:
+## ``generic_test_observations`` (the framework-neutral ``ext_test_execution``
+## declaration and row, imported from reprobuild's ``ct_test_interface`` leaf
+## contract rather than copied) and ``tap_runner`` (a TAP 13 adapter — the
+## second, non-CodeTracer runner that layer needs to be shown generic).
+## Neither links a store, a socket or a daemon; both produce plain values a
+## host writes.
 import ./repro_test_adapters/test_runner
 import ./repro_test_adapters/generic_test_observations
 import ./repro_test_adapters/tap_runner

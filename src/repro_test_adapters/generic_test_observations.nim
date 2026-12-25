@@ -1,20 +1,16 @@
 ## The FRAMEWORK-NEUTRAL test observation an adapter produces, and the
 ## registry declaration it produces it under.
 ##
-## Normative specification:
+## It implements RunQuota's generic test-execution extension: one table of
+## test outcomes that every runner fills the same way.
 ##
-## * ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Domain
-##   Extensions" → "Generic test-execution extension", and invariants
-##   OS-5, OS-8;
-## * ``reprobuild-specs/RunQuota-Observation-Store.milestones.org`` §M20.
-##
-## **THIS MODULE IS THE SECOND DECLARER OF ``ext_test_execution``, AND
-## THAT IS ITS REASON FOR EXISTING.** OS-8: "The generic test layer MUST
-## be populated by at least two different runners. A schema only one
-## runner can populate has failed this." The first declarer is
-## CodeTracer's ``HistoryReporter`` (``ct_test_history``, reprobuild
-## M19). This one is reached by any adapter built on this package's
-## ``TestRunner`` contract — today the TAP runner in ``tap_runner``.
+## **THIS MODULE IS THE SECOND DECLARER OF ``ext_test_execution``, AND THAT IS
+## ITS REASON FOR EXISTING.** A generic layer that only one runner can fill
+## has not shown that it is generic; it needs at least two different runners.
+## The first declarer is CodeTracer's ``HistoryReporter``
+## (``ct_test_history``, in reprobuild). This one is reached by any adapter
+## built on this package's ``TestRunner`` contract — today the TAP runner in
+## ``tap_runner``.
 ##
 ## **THE TRIPLE IS IMPORTED, NEVER SPELLED.** Every identifier below
 ## comes from ``ct_test_interface/test_execution_extension``: the
@@ -88,11 +84,11 @@ type
   ObservationCell* = object
     ## One opaque cell, in the host's transport-independent form.
     ##
-    ## ``ockNull`` IS NOT "THE EMPTY STRING" AND NOT "ZERO". §"executions":
-    ## "A figure the writer was not given MUST be stored as NULL, never as
-    ## zero. Zero is a measurement." A TAP producer knows no per-case
-    ## stderr size; writing 0 would claim the case wrote nothing to stderr
-    ## and no reader could tell that apart from a case that genuinely did.
+    ## ``ockNull`` IS NOT "THE EMPTY STRING" AND NOT "ZERO". A figure the
+    ## writer was not given is stored as NULL, never as zero, because zero is
+    ## a measurement. A TAP producer knows no per-case stderr size; writing 0
+    ## would claim the case wrote nothing to stderr and no reader could tell
+    ## that apart from a case that genuinely did.
     kind*: ObservationCellKind
     text*: string
     number*: int64
@@ -105,7 +101,7 @@ type
     ## null`` columns. Every other field has an explicit "known" flag or an
     ## empty-means-absent rule, because a framework that does not have the
     ## fact must record an ABSENCE rather than invent a value — which is
-    ## precisely the property M20 exists to demonstrate is real.
+    ## precisely the property a second runner exists to show is real.
     testId*: string
     suite*: string
       ## Empty means "this framework has no suite for this case", written
@@ -215,8 +211,8 @@ proc recordable*(outcome: TestOutcome): bool =
   ## Whether this outcome can fill every ``not null`` column of the generic
   ## table — i.e. whether it is recordable AT ALL.
   ##
-  ## THE OS-8 CLAUSE IN EXECUTABLE FORM: "no CodeTracer-specific column is
-  ## required to record a test outcome". This proc reads no CodeTracer
-  ## fact because there is none to read; an adapter that can name its case
-  ## and say what happened is complete.
+  ## THE GENERIC LAYER'S PROMISE IN EXECUTABLE FORM: recording a test outcome
+  ## requires no CodeTracer-specific column. This proc reads no CodeTracer
+  ## fact because there is none to read; an adapter that can name its case and
+  ## say what happened is complete.
   outcome.testId.len > 0 and outcome.attempt >= 1

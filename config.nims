@@ -5,15 +5,15 @@ import std/[os, strutils]
 # contract package that declares the ``ext_test_execution`` registry triple,
 # its DDL ladder and its column list.
 #
-# WHY AN EDGE RATHER THAN A COPY. RunQuota-Observation-Store §"Domain
-# Extensions" registers ONE generic test extension for every runner. Two
-# runners that spell the ``extension_id`` / ``owner`` / ``schema_version``
-# triple separately will eventually spell it differently, and RunQuota cannot
-# tell them apart: ``declareExtension`` writes ``owner`` at FIRST registration
-# and never compares it again, so a drifted owner is accepted in silence and a
-# drifted id simply creates a second table that no query joins. A copied
-# constant is therefore a defect with no detector. The edge removes the
-# possibility instead of testing for it.
+# WHY AN EDGE RATHER THAN A COPY. RunQuota's observation store registers ONE
+# generic test extension for every runner. Two runners that spell the
+# ``extension_id`` / ``owner`` / ``schema_version`` triple separately will
+# eventually spell it differently, and RunQuota cannot tell them apart:
+# ``declareExtension`` writes ``owner`` at FIRST registration and never
+# compares it again, so a drifted owner is accepted in silence and a drifted
+# id simply creates a second table that no query joins. A copied constant is
+# therefore a defect with no detector. The edge removes the possibility
+# instead of testing for it.
 #
 # WHY THIS EDGE DOES NOT REINSTATE THE CYCLE THE README DESCRIBES.
 # ``ct_test_interface`` is not the reprobuild ENGINE: its whole content is

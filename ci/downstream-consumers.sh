@@ -37,7 +37,7 @@
 #       * a compile of tools/tap-test-runner/repro_tap_test_runner.nim, the
 #         second runner, built on `generic_test_observations` through
 #         libs/repro_generic_test_recorder.
-#     The M20 test that drives the TAP runner against a live runquotad
+#     The test that drives the TAP runner against a live runquotad
 #     (t_m20_second_runner_generic_layer) is not run: it needs reprobuild's
 #     whole engine and runquota built, which a lane per adapters change
 #     cannot afford on the shared pool. The compile above is where the

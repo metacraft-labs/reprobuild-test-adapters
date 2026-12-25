@@ -86,14 +86,14 @@ let runner = newTestRunner(
 Consumer side (a reprobuild project) — recognize and install it via the active
 build context's `setTestRunner`.
 
-### The TAP adapter (RunQuota-Observation-Store M20)
+### The TAP adapter
 
 `tap_runner` is a TAP 13 adapter: a runner for producers written in any
 language, with no suite concept, no per-case output separation, and none of
-CodeTracer's trace facts. It exists to satisfy OS-8 — "the generic test layer
-MUST be populated by at least two different runners" — from outside
-CodeTracer's ecosystem, so that the absences the generic schema made nullable
-are exercised by a runner that genuinely has them.
+CodeTracer's trace facts. RunQuota's generic test layer is only shown to be
+generic once at least two different runners fill it, and this is the second
+one, from outside CodeTracer's ecosystem, so that the absences the generic
+schema made nullable are exercised by a runner that genuinely has them.
 
 ```nim
 import repro_test_adapters

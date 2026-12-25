@@ -1,13 +1,12 @@
 ## ``TestRunner`` cross-cutting contract — the shared types a test-runner
 ## adapter library instantiates and its reprobuild consumer recognizes.
 ##
-## Per Reprobuild-Standard-Library §"Cross-Cutting Interfaces" /
-## §"`TestRunner`", this module *declares* the contract that test-runner
-## adapter packages satisfy. The interface is expressed as a
-## vtable-style record of ``proc`` fields (per Package-Model §"The
-## framework-recognition interface lives outside reprobuild") so a
-## ``TestRunner`` value can be constructed by any adapter package
-## without recompiling its consumers.
+## ``TestRunner`` is one of reprobuild's cross-cutting interfaces: this module
+## *declares* the contract that test-runner adapter packages satisfy. The
+## interface is expressed as a vtable-style record of ``proc`` fields, because
+## the code that recognizes a test framework lives outside reprobuild, so a
+## ``TestRunner`` value can be constructed by any adapter package without
+## recompiling its consumers.
 ##
 ## This contract lives in the standalone ``repro_test_adapters`` package
 ## (depended on by both the reprobuild engine and out-of-tree adapter
@@ -53,9 +52,9 @@ type
   TestRunner* = ref object of RootObj
     ## Vtable for a test-runner adapter. The interface is intentionally
     ## stored as a ``ref object`` (inheriting ``RootObj``) so the
-    ## ``PackageBuildState`` slots can hold the value as a ``RootRef``
-    ## per the M3 layering described in
-    ## ``runtime_core.nim`` §"M3 — cross-cutting interface slots".
+    ## ``PackageBuildState`` slots can hold the value as a ``RootRef``;
+    ## reprobuild's ``runtime_core.nim`` describes those cross-cutting
+    ## interface slots.
     name*: string
       ## Adapter identity, e.g. ``"default-test-runner"`` or
       ## ``"ct-test-runner"``.
@@ -79,9 +78,9 @@ proc newTestRunner*(
     ): TestRunner =
   ## Builder for a fully populated ``TestRunner``. Adapter packages
   ## invoke this rather than constructing the object literally so that
-  ## additive vtable extensions in later milestones (``runBatch``,
-  ## ``supportsPartition``) don't break existing constructor sites at
-  ## the spec's "additive only within a major version" guarantee.
+  ## vtable fields added later (``runBatch``, ``supportsPartition``)
+  ## don't break existing constructor sites; the contract only grows
+  ## within a major version.
   TestRunner(
     name: name,
     run: run,

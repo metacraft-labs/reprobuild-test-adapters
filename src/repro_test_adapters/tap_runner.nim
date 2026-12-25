@@ -1,26 +1,23 @@
 ## A TAP (Test Anything Protocol) test-runner adapter — the SECOND runner
-## RunQuota-Observation-Store §M20 requires, and deliberately nothing to
-## do with CodeTracer.
+## of RunQuota's generic test layer, and deliberately nothing to do with
+## CodeTracer. Its ``ext_test_execution`` rows are read back by
+## reprobuild's test runner (``stats flaky`` / ``stats duration``,
+## querying RunQuota) exactly as CodeTracer's are, with nothing telling
+## the two apart.
 ##
-## Normative specification:
+## Specification:
 ##
-## * ``reprobuild-specs/RunQuota-Observation-Store.milestones.org`` §M20
-##   — "A non-CodeTracer runner via ``reprobuild-test-adapters`` writes
-##   ``ext_test_execution`` rows that ``stats flaky``/``duration`` query
-##   indistinguishably from CodeTracer's";
-## * ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Generic
-##   test-execution extension", invariant OS-8;
 ## * TAP version 13, https://testanything.org/tap-version-13-specification.html
 ##
-## **WHY TAP AND NOT A SECOND NIM RUNNER.** OS-8 is about a schema that
-## only one runner can populate. A second runner sharing the first one's
-## language, its ``std/unittest`` fork, its ``--list-json`` protocol and
-## its result-document format would populate the layer the same way for
-## the same reasons and prove nothing. TAP is a line protocol from
-## outside this ecosystem entirely (perl's ``prove``, ``node:test``,
-## libtap, pytest-tap), it is emitted by processes written in any
-## language, and — the part that matters here — it is MISSING facts
-## CodeTracer's runner has:
+## **WHY TAP AND NOT A SECOND NIM RUNNER.** What a second runner guards
+## against is a schema that only one runner can populate. A second
+## runner sharing the first one's language, its ``std/unittest`` fork,
+## its ``--list-json`` protocol and its result-document format would
+## populate the layer the same way for the same reasons and prove
+## nothing. TAP is a line protocol from outside this ecosystem entirely
+## (perl's ``prove``, ``node:test``, libtap, pytest-tap), it is emitted
+## by processes written in any language, and — the part that matters
+## here — it is MISSING facts CodeTracer's runner has:
 ##
 ## * no suite concept, so ``suite`` is genuinely absent rather than empty;
 ## * no per-case output separation, so ``stdout_len``/``stderr_len`` are
@@ -30,8 +27,8 @@
 ##   never declares that extension.
 ##
 ## Every one of those absences is a NULL the generic layer already had a
-## place for. If any of them had to be faked, the layer would have failed
-## OS-8 and this file is where that would have shown up.
+## place for. If any of them had to be faked, the layer would not be
+## generic, and this file is where that would have shown up.
 ##
 ## **THE VTABLE IS THIS PACKAGE'S OWN CONTRACT.** ``tapTestRunner()``
 ## returns a ``TestRunner``, so the adapter is installed exactly the way
@@ -54,9 +51,9 @@ const
   TapRunnerName* = "tap-test-runner"
     ## The adapter identity. Recorded as the RunQuota ``runs.tool`` value
     ## by the host, which is what makes the two runners' RUNS
-    ## distinguishable while their generic ROWS are not — the distinction
-    ## OS-8 wants preserved is by extension table and by run, never by a
-    ## column of the shared layer.
+    ## distinguishable while their generic ROWS are not — the two are told
+    ## apart by extension table and by run, never by a column of the shared
+    ## layer.
   TapRunnerVersion* = "1"
 
 type

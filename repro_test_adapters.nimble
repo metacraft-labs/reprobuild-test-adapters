@@ -5,7 +5,7 @@ license = "MIT"
 srcDir = "src"
 requires "nim >= 2.2.0"
 
-# RunQuota-Observation-Store M20: ``generic_test_observations`` imports
+# ``generic_test_observations`` imports
 # reprobuild's ``ct_test_interface`` leaf contract for the
 # ``ext_test_execution`` registry triple, DDL ladder and column order. It is
 # NOT a nimble ``requires`` because ``ct_test_interface`` is not published as

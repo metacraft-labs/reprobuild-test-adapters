@@ -4,15 +4,14 @@ name: CI (reprobuild)
 # deterministic dev env through reprobuild instead of `nix develop` or
 # `env.ps1`. Runs alongside the existing `ci.yml` (`nix`) and any
 # `windows-build.yml` (`windows-diy`) entries so regressions in either
-# of the older paths still gate merges — see
-# `codetracer-specs/Repo-Requirements.md` §2.9 and
-# `metacraft-dev-guidelines/policies/ci-shared-dev-env.md` §4 for the
-# rollout shape.
+# of the older paths still gate merges. The reprobuild run is added beside
+# them rather than replacing them, so it can prove itself before the older
+# paths are retired.
 #
-# The `setup-dev-env` composite action accepts `env-flavor: reprobuild`
-# (target state per the policy). When the action's reprobuild branch
-# lands, this workflow exercises it end-to-end on every supported
-# host without any other repo-side change.
+# The `setup-dev-env` composite action accepts `env-flavor: reprobuild`, the
+# flavor every repository is meant to end up on. When the action's reprobuild
+# branch lands, this workflow exercises it end-to-end on every supported host
+# without any other repo-side change.
 
 on:
   push:
@@ -52,14 +51,13 @@ jobs:
         run: bash ci/capture-checkout-git-templates.sh "$RUNNER_TEMP/adapters-checkout-git-templates"
 
       # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone private
-      # metacraft-labs repos (codetracer-native-recorder, runquota,
-      # repo-workspaces, etc.).  GitHub free plan restricts org-level
+      # app so the reprobuild flake/sibling steps can clone the private
+      # repositories they depend on.  GitHub free plan restricts org-level
       # secrets with visibility ALL from being readable in private repos,
       # so we mint per-run tokens from the app secrets stored at repo
       # level (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      # Minted before the sibling clones so the workspace-lock manifest
-      # checkout (private metacraft-manifests) can authenticate.
+      # Minted before the sibling clones so the checkout of the private
+      # workspace-lock manifest can authenticate.
       - name: Mint installation token for cross-repo sibling clones
         id: ci_token
         uses: actions/create-github-app-token@v2

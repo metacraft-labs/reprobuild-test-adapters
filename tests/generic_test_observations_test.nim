@@ -1,13 +1,8 @@
-## M20 / OS-8, the half that is assertable without a daemon: this package
-## is a SECOND DECLARER of ``ext_test_execution`` that shares the first
-## declarer's constants rather than copying them, and its TAP adapter can
-## fill every required column without inventing a value.
-##
-## Normative sources:
-##
-## * ``reprobuild-specs/RunQuota-Observation-Store.milestones.org`` §M20;
-## * ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Generic
-##   test-execution extension", invariants OS-5 and OS-8.
+## The second-runner property of RunQuota's generic test layer, the half that
+## is assertable without a daemon: this package is a SECOND DECLARER of
+## ``ext_test_execution`` that shares the first declarer's constants rather
+## than copying them, and its TAP adapter can fill every required column
+## without inventing a value.
 ##
 ## THE OTHER HALF IS IN REPROBUILD. Whether two runners' rows actually
 ## land in one table and are actually queried indistinguishably is a
@@ -90,8 +85,8 @@ suite "M20 the generic declaration is shared, not copied":
     check testExecutionRowColumns() == testExecutionColumns()
 
   test "every required column is filled and nothing else has to be":
-    # THE M20 GATE CLAUSE, in the form this package can assert: "no
-    # CodeTracer-specific column is required to record a test outcome".
+    # THE GENERIC LAYER'S PROMISE, in the form this package can assert:
+    # recording a test outcome requires no CodeTracer-specific column.
     # The outcome below carries NOTHING but the three universal facts.
     let bare = TestOutcome(testId: "alpha", attempt: 1, status: tsPass)
     check bare.recordable()
@@ -113,8 +108,8 @@ suite "M20 the generic declaration is shared, not copied":
     check optionalNulls == columns.len - testExecutionRequiredColumns().len
 
   test "an absent figure is NULL and never zero or empty":
-    # §"executions": "A figure the writer was not given MUST be stored as
-    # NULL, never as zero. Zero is a measurement."
+    # A figure the writer was not given is stored as NULL, never as zero,
+    # because zero is a measurement.
     let outcome = TestOutcome(testId: "alpha", attempt: 1, status: tsPass)
     let columns = testExecutionRowColumns()
     let values = testExecutionRow(outcome)
