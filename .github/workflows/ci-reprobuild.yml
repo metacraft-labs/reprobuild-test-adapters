@@ -26,17 +26,27 @@ on:
 permissions:
   contents: read
 
+# Forks: every job carries the same-repository guard, so on a pull request from a fork no job
+# runs and fork code does not reach the self-hosted runners. It is the downstream job's only
+# job-level condition, the one tests/test_downstream_lane.sh accepts. On push the pull_request
+# object is empty; the guard's first clause (`github.event_name != 'pull_request'`) keeps push
+# runs going. Actions
+# are pinned by full commit sha (tag in the trailing comment). setup-dev-env 1a8ad2bd gets no
+# GitHub token, and the runtime step reads the Reprobuild pin from the same commit.
+
 jobs:
   choose-linux-arm64:
     # GitHub's hosted ARM runner for this public repository. Jobs sent to the
     # self-hosted `[self-hosted, linux, arm64]` pool in December 2026 found no
     # runner and waited until they were cancelled. Those labels stay the fallback.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: ubuntu-24.04-arm
       fallback: '["self-hosted","linux","arm64"]'
 
   reprobuild:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     needs: choose-linux-arm64
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
@@ -60,14 +70,14 @@ jobs:
             runner: [self-hosted, windows, arm64]
     runs-on: ${{ matrix.os == 'linux' && matrix.arch == 'arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Capture actual initialized checkout Git templates
         if: matrix.os == 'linux'
         shell: bash
         run: bash ci/capture-checkout-git-templates.sh "$RUNNER_TEMP/adapters-checkout-git-templates"
 
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # devops-modules dev, 2026-12-11
         if: matrix.os == 'linux'
         with:
           # The pinned reprobuild package is published to the private Attic
@@ -102,11 +112,11 @@ jobs:
           receipt_python="$receipt_python_out/bin/python3"
           "$receipt_python" -c 'import json,sys; print(sys.version)'
           # The engine that runs `repro build`/`repro test` on this lane is the
-          # fleet pin, the revision setup-dev-env@dev installs by default
+          # fleet pin, the revision setup-dev-env 1a8ad2bd installs by default
           # (its pins/reprobuild.json), not the ../reprobuild sibling's. This
           # step runs before setup-dev-env, so it reads the pin from the same
-          # ref; setup-dev-env admits the package only if it is that pin's.
-          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/dev#pins.reprobuild.rev)"
+          # commit; setup-dev-env admits the package only if it is that pin's.
+          repro_rev="$(nix eval --raw github:metacraft-labs/metacraft-github-actions/1a8ad2bd4f158dc9ca897b97773ea708545555a3#pins.reprobuild.rev)"
           [[ "$repro_rev" =~ ^[0-9a-f]{40}$ ]]
           package_json="$RUNNER_TEMP/adapters-own-repro-package.json"
           nix build --no-link --json --no-update-lock-file "github:metacraft-labs/reprobuild/$repro_rev#reprobuild" > "$package_json"
@@ -147,7 +157,7 @@ jobs:
         # (reprobuild, providing the actual ct_test_interface source leaf) at the
         # workspace-lock-pinned revisions before materialising the env.
         id: dev-env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
@@ -262,7 +272,7 @@ jobs:
 
       - name: Retain Linux runtime source and package identities
         if: always() && matrix.os == 'linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: adapters-repro-runtime-${{ matrix.arch }}
           path: ${{ runner.temp }}/adapters-repro-runtime-receipt/
@@ -337,7 +347,7 @@ jobs:
       # artifacts are the only way to find out why any of it actually fails.
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reprobuild-logs-${{ matrix.os }}-${{ matrix.arch }}
           path: |
@@ -349,7 +359,7 @@ jobs:
 
       - name: Retain checkout template authority hashes
         if: always() && matrix.os == 'linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: adapters-checkout-template-authority-${{ matrix.arch }}
           path: |
@@ -380,6 +390,7 @@ jobs:
   # A MISSING CONSUMER IS AN ERROR, NEVER A SKIP: every clone fails the job
   # when it fails, and the driver refuses a missing entry point by name.
   downstream:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     name: downstream — reprobuild-ct-test-runner and reprobuild against this contract
     runs-on: [self-hosted, linux, x64]
     # Not measured on CI yet. Measured on a warm Linux workstation store: both
@@ -388,7 +399,7 @@ jobs:
     # dev shells (reprobuild's is large) first.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The consumers are public and are cloned without a credential, so
           # no step needs the checkout's.
@@ -425,7 +436,7 @@ jobs:
         # triggering repository; an empty list would fall back to
         # .github/sibling-repos and clone ../reprobuild at the locked pin over
         # the dev head).
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
         with:
           env-flavor: nix
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}

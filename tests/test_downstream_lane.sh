@@ -9,7 +9,8 @@
 #
 #   1. WIRING. .github/workflows/ci-reprobuild.yml has a `downstream` job that
 #      runs on pull requests, clones both consumers, and runs
-#      ci/downstream-consumers.sh and this test.
+#      ci/downstream-consumers.sh and this test. Its only permitted job-level
+#      condition is the same-repository guard (no run for a fork's pull request).
 #   2. MUTATION CONTROL. A copy of this checkout whose `TestRunner` contract is
 #      broken (`newTestRunner`, which both consumers call, renamed) is handed
 #      to the driver once per consumer. Each run must fail, and its log must
@@ -52,9 +53,19 @@ if [[ -z "${job}" ]]; then
   fail "the workflow has no 'downstream' job"
 else
   pass "the workflow has a 'downstream' job"
-  grep -Eq '^[[:space:]]+if:' <<<"$(awk '/^  downstream:/{f=1; next} f && /^    steps:/{exit} f' "${workflow}")" &&
-    fail "the downstream job is conditional (a job-level 'if:'), so it can skip to green" ||
+  # The one job-level condition allowed is the same-repository guard every job of the workflow
+  # carries: it skips the job only on a pull request from a fork, whose code must not run on our
+  # self-hosted runner, and never on push or on a pull request from this repository. Any other
+  # condition, or a second one, could skip the lane to green.
+  guard="    if: \${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}"
+  conds="$(awk '/^  downstream:/{f=1; next} f && /^    steps:/{exit} f' "${workflow}" | grep -E '^[[:space:]]+if:' || true)"
+  if [[ -z "${conds}" ]]; then
     pass "the downstream job has no job-level condition"
+  elif [[ "${conds}" == "${guard}" ]]; then
+    pass "the downstream job's only job-level condition is the same-repository guard"
+  else
+    fail "the downstream job has a job-level condition other than the same-repository guard, so it can skip to green"
+  fi
   grep -q 'continue-on-error' <<<"${job}" &&
     fail "the downstream job uses continue-on-error, so it cannot fail CI" ||
     pass "the downstream job can fail CI"
