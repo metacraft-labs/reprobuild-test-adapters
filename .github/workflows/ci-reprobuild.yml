@@ -19,6 +19,13 @@ on:
   pull_request:
     branches: [main, dev, stable]
 
+# Every repository these jobs read -- this one, its siblings (reprobuild,
+# runquota), the consumers the downstream job clones, and every flake and
+# repro.lock input of each -- is public. So the jobs mint no GitHub App
+# token, and the workflow's own token can only read.
+permissions:
+  contents: read
+
 jobs:
   reprobuild:
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
@@ -50,22 +57,6 @@ jobs:
         shell: bash
         run: bash ci/capture-checkout-git-templates.sh "$RUNNER_TEMP/adapters-checkout-git-templates"
 
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone the private
-      # repositories they depend on.  GitHub free plan restricts org-level
-      # secrets with visibility ALL from being readable in private repos,
-      # so we mint per-run tokens from the app secrets stored at repo
-      # level (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      # Minted before the sibling clones so the checkout of the private
-      # workspace-lock manifest can authenticate.
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         if: matrix.os == 'linux'
         with:
@@ -85,7 +76,7 @@ jobs:
         if: matrix.os == 'linux'
         shell: bash
         env:
-          NIX_CONFIG: access-tokens = github.com=${{ steps.ci_token.outputs.token }}
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -117,8 +108,8 @@ jobs:
           test -x "$package/bin/repro"
           test -x "$package/bin/.repro-wrapped"
           test -x "$package/libexec/reprobuild-nix-daemon"
-          # refresh-build-auth runs outside any dev shell, where the runner
-          # image has no python3; it reads REPROBUILD_BOOTSTRAP_PYTHON first.
+          # Later steps run outside any dev shell, where the runner image has
+          # no python3; they read REPROBUILD_BOOTSTRAP_PYTHON.
           {
             printf 'REPROBUILD_REPRO=%s/bin/repro\n' "$package"
             printf 'REPROBUILD_NIX_DAEMON_BIN=%s/libexec/reprobuild-nix-daemon\n' "$package"
@@ -137,18 +128,6 @@ jobs:
           "$receipt_python" -c 'import json,sys; m=json.load(open(sys.argv[1])); p=json.load(open(sys.argv[2])); assert p["storePath"]==m["path"]; assert p["hash"]==m["locked"]["narHash"]' "$RUNNER_TEMP/adapters-own-repro-source.json" "$RUNNER_TEMP/adapters-own-repro-prefetch.json"
           source_root="$("$receipt_python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$RUNNER_TEMP/adapters-own-repro-source.json")"
           sha256sum "$source_root/flake.nix" "$source_root/flake.lock" "$package/bin/repro" "$package/bin/.repro-wrapped" "$package/libexec/reprobuild-nix-daemon" | tee "$receipt/identities.sha256"
-
-      # The Linux package build above can outlast the first token (job
-      # 131177548993 in nim-acp: a 61-minute-old token failed the sibling
-      # clone), and setup-dev-env's Git CLI credential cannot be rotated while
-      # it runs, so mint a fresh one for it.
-      - name: Mint a fresh installation token for setup-dev-env
-        id: ci_token_setup
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Setup dev env (reprobuild flavor)
         # setup-dev-env clones the siblings listed in .github/sibling-repos
@@ -171,9 +150,6 @@ jobs:
           # This engine is independent of the ../reprobuild sibling, which is a
           # source dependency (ct_test_interface) at the revision repro.lock pins.
           repro-package: ${{ steps.linux_runtime.outputs.package }}
-          gh-token: ${{ steps.ci_token_setup.outputs.token }}
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the pinned engine
         # setup-dev-env reports the engine it installed. It is the pin, not an
@@ -198,32 +174,6 @@ jobs:
             test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
             test -z "$(git -C .reprobuild-src status --porcelain)"
           fi
-
-      - name: Verify the inherited job Git authentication scope
-        if: matrix.os == 'linux'
-        shell: bash
-        run: |
-          count="${GIT_CONFIG_COUNT:-0}"
-          [[ "$count" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Malformed inherited Git configuration count" >&2; exit 1; }
-          test "$count" -le 256 || { echo "Oversized inherited Git configuration count" >&2; exit 1; }
-          for ((i=0; i<count; i++)); do
-            key_name="GIT_CONFIG_KEY_$i"
-            key="${!key_name-}"
-            case "$key" in
-              http.https://github.com/metacraft-labs/.extraHeader|http.https://github.com/metacraft-labs/.extraheader)
-                printf 'Known job authentication key: %s\n' "$key" ;;
-              *) echo 'Unrelated or unknown inherited Git configuration: refusing replacement' >&2; exit 1 ;;
-            esac
-          done
-          printf 'Qualified inherited Git authentication key count: %s\n' "$count"
-
-      - name: Refresh job-scoped authentication for the owning Nix package
-        if: matrix.os == 'linux'
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Test the locked-sibling reader the next step relies on
         # ci/locked-sibling-revision.py decides which ../reprobuild revision
@@ -291,8 +241,8 @@ jobs:
       - name: Verify the dev shell writes nothing into another repository
         # Enters this flake's dev shell from a scratch repository (it must
         # write nothing there) and from this checkout (it must install the
-        # pre-commit hook). Runs after the authentication refresh above, which
-        # the dev shell's flake inputs are fetched with.
+        # pre-commit hook). Its flake inputs are public and locked; Nix
+        # fetches them without a credential.
         if: matrix.os == 'linux'
         shell: bash
         run: bash tests/test_dev_shell_writes_nothing_elsewhere.sh
@@ -306,17 +256,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # The installation token lasts an hour. Setup and the engine build can
-      # outlive it, and a long macOS run then fails fetching a flake input with
-      # HTTP 401. The Linux lane refreshes before its own Nix build above.
-      - name: Refresh authentication before repro build
-        if: matrix.os != 'linux'
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: repro build
         # Compiles both real test binaries through the existing test-builds
         # collection; the package has no executable shipping target.
@@ -329,14 +268,6 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
           "$REPROBUILD_REPRO" build test-builds --daemon=off --tool-provisioning=path
-
-      - name: Refresh authentication before repro test
-        if: matrix.os != 'linux'
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: repro test
         # Materialises the `test` collection.
@@ -446,45 +377,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # setup-dev-env gives later git calls a credential; a second
-          # persisted one makes GitHub refuse the request ("Duplicate header").
+          # The consumers are public and are cloned without a credential, so
+          # no step needs the checkout's.
           persist-credentials: false
-
-      - name: Mint installation token for the consumer clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Clone the consumers at the head of their dev
         # Beside this checkout, where ci/downstream-consumers.sh looks for them.
         id: consumers
-        uses: metacraft-labs/metacraft-github-actions/git-auth@dev
-        with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          working-directory: ${{ github.workspace }}
-          run: |
-            set -euo pipefail
-            parent="$(cd .. && pwd)"
-            for repo in reprobuild-ct-test-runner reprobuild; do
-              dir="${parent}/${repo}"
-              rev="$(git ls-remote "https://github.com/metacraft-labs/${repo}" refs/heads/dev | cut -f1)"
-              [[ "${rev}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve ${repo}@dev (got '${rev}')"; exit 1; }
-              rm -rf "${dir}"
-              git init -q "${dir}"
-              git -C "${dir}" remote add origin "https://github.com/metacraft-labs/${repo}"
-              git -C "${dir}" fetch -q --depth 1 origin "${rev}"
-              git -C "${dir}" -c advice.detachedHead=false checkout -q FETCH_HEAD
-              got="$(git -C "${dir}" rev-parse HEAD)"
-              [ "${got}" = "${rev}" ] || { echo "::error::fetched ${repo} ${got}, not ${rev}"; exit 1; }
-              echo "${repo}@dev = ${got}"
-              echo "- consumer \`${repo}\` at \`${got}\` (dev head)" >> "${GITHUB_STEP_SUMMARY}"
-            done
-            echo "- adapters under test: \`${GITHUB_SHA}\`" >> "${GITHUB_STEP_SUMMARY}"
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          parent="$(cd .. && pwd)"
+          for repo in reprobuild-ct-test-runner reprobuild; do
+            dir="${parent}/${repo}"
+            rev="$(git ls-remote "https://github.com/metacraft-labs/${repo}" refs/heads/dev | cut -f1)"
+            [[ "${rev}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve ${repo}@dev (got '${rev}')"; exit 1; }
+            rm -rf "${dir}"
+            git init -q "${dir}"
+            git -C "${dir}" remote add origin "https://github.com/metacraft-labs/${repo}"
+            git -C "${dir}" fetch -q --depth 1 origin "${rev}"
+            git -C "${dir}" -c advice.detachedHead=false checkout -q FETCH_HEAD
+            got="$(git -C "${dir}" rev-parse HEAD)"
+            [ "${got}" = "${rev}" ] || { echo "::error::fetched ${repo} ${got}, not ${rev}"; exit 1; }
+            echo "${repo}@dev = ${got}"
+            echo "- consumer \`${repo}\` at \`${got}\` (dev head)" >> "${GITHUB_STEP_SUMMARY}"
+          done
+          echo "- adapters under test: \`${GITHUB_SHA}\`" >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Setup dev env (Nix and the job's credentials)
+      - name: Setup dev env (Nix)
         # No sibling is cloned here: the consumers are the dev heads cloned
         # above, not lock-pinned siblings. This repository is listed only to
         # keep the list non-empty (clone-siblings skips an entry naming the
@@ -494,12 +415,6 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          # With the App's id and key the credential broker re-mints the Nix
-          # GitHub credential if realising reprobuild's dev shell outlives the
-          # token's hour.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN }}
